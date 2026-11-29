@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Optional
+import time
 import zmq
 import json
 
@@ -57,6 +58,7 @@ class OdmHandler:
                 
                 msg_data = {
                     "ts": int(ts_mono),
+                    "host_mono_ns": time.monotonic_ns(),
                     "left_steps": int(left_steps),
                     "right_steps": int(right_steps),
                     "left_speed": int(left_speed),

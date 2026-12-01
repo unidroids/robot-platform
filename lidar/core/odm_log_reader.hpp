@@ -33,6 +33,16 @@ struct FusionGtSample {
     double gyro_z_deg_s = 0.0;
     double hAcc_mm = 99999.0;
     bool is_stationary = false;
+    bool is_rtk = false;
+    bool is_dr = false;
+};
+
+struct LoggerGyroSample {
+    double mono_s = 0.0;
+    double ts_s = 0.0;
+    double wz_deg_s = 0.0;
+    double pitch_deg = 0.0;
+    double roll_deg = 0.0;
 };
 
 namespace detail {
@@ -84,9 +94,25 @@ inline bool extractJsonBool(const std::string& json, const char* key, bool& out)
     return false;
 }
 
+inline bool extractJsonString(const std::string& json, const char* key, std::string& out) {
+    std::string needle = std::string("\"") + key + "\"";
+    std::size_t pos = json.find(needle);
+    if (pos == std::string::npos) return false;
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return false;
+    ++pos;
+    std::size_t end_q = json.find('"', pos);
+    if (end_q == std::string::npos) return false;
+    out = json.substr(pos, end_q - pos);
+    return true;
+}
+
 } // namespace detail
 
-/// Holds ODM odometry timeline and optional FUSION RTK ground-truth from logger-*.dat.
+/// Holds ODM odometry timeline and optional FUSION RTK ground-truth + GYRO from logger-*.dat.
 class OdmLogTimeline {
 public:
     static constexpr double kOdmScaleFactor = 1.05;
@@ -94,6 +120,7 @@ public:
     double base_time_s = 0.0;
     std::vector<OdmSample> odm;
     std::vector<FusionGtSample> fusion;
+    std::vector<LoggerGyroSample> gyro;
 
     bool has_origin = false;
     double origin_lat_deg = 0.0;
@@ -101,12 +128,14 @@ public:
 
     bool loadLoggerFile(const std::string& path,
                         double min_mono_s = 0.0,
-                        double max_mono_s = 1e18) {
+                        double max_mono_s = 1e18,
+                        bool load_full_gyro = false) {
         std::ifstream ifs(path);
         if (!ifs.is_open()) return false;
 
         odm.clear();
         fusion.clear();
+        gyro.clear();
         has_origin = false;
 
         std::string line;
@@ -132,11 +161,33 @@ public:
 
             double offset_s = std::strtod(line.c_str(), nullptr);
             double mono_s = base_time_s + offset_s;
-            if (mono_s < min_mono_s) continue;
-            if (mono_s > max_mono_s) break;
+            if (!load_full_gyro && mono_s > max_mono_s) break;
+
+            bool in_window = (mono_s >= min_mono_s && mono_s <= max_mono_s);
+            if (!in_window && !load_full_gyro) continue;
 
             std::string endpoint = line.substr(sp1 + 1, sp2 - sp1 - 1);
             std::string topic = line.substr(sp2 + 1, sp3 - sp2 - 1);
+
+            if ((in_window || load_full_gyro) &&
+                endpoint == "ipc:///tmp/robot-gnss-imu" && topic == "GYRO") {
+                std::string json = line.substr(sp3 + 1);
+                LoggerGyroSample gs{};
+                gs.mono_s = mono_s;
+                gs.ts_s = mono_s;
+                double ts_val = 0.0;
+                if (detail::extractJsonDouble(json, "ts", ts_val) && ts_val > 0.0) {
+                    gs.ts_s = ts_val;
+                }
+                if (detail::extractJsonDouble(json, "wz", gs.wz_deg_s)) {
+                    detail::extractJsonDouble(json, "pitch", gs.pitch_deg);
+                    detail::extractJsonDouble(json, "roll", gs.roll_deg);
+                    gyro.push_back(gs);
+                }
+                continue;
+            }
+
+            if (!in_window) continue;
 
             if (endpoint == "ipc:///tmp/robot-drive" && topic == "ODM") {
                 std::string json = line.substr(sp3 + 1);
@@ -191,6 +242,13 @@ public:
                 detail::extractJsonDouble(json, "gyroZ", fs.gyro_z_deg_s);
                 detail::extractJsonDouble(json, "hAcc", fs.hAcc_mm);
                 detail::extractJsonBool(json, "is_stationary", fs.is_stationary);
+                std::string gps_sol, bestnav_pt;
+                detail::extractJsonString(json, "gpsSol", gps_sol);
+                detail::extractJsonString(json, "bestnav_pos_type", bestnav_pt);
+                fs.is_dr = (gps_sol.find("DEAD") != std::string::npos) ||
+                           (bestnav_pt.find("DEAD") != std::string::npos);
+                fs.is_rtk = (!fs.is_dr && fs.hAcc_mm < 50.0 &&
+                             (bestnav_pt.empty() || bestnav_pt == "NARROW_INT" || gps_sol == "NARROW_INT"));
 
                 if (fs.lat_deg != 0.0 && fs.lon_deg != 0.0) {
                     if (!has_origin) {
@@ -273,6 +331,8 @@ public:
         out.pitch_deg = a.pitch_deg + alpha * (b.pitch_deg - a.pitch_deg);
         out.roll_deg = a.roll_deg + alpha * (b.roll_deg - a.roll_deg);
         out.hAcc_mm = std::max(a.hAcc_mm, b.hAcc_mm);
+        out.is_dr = a.is_dr || b.is_dr;
+        out.is_rtk = a.is_rtk && b.is_rtk;
         double dh = std::fmod(b.heading_deg - a.heading_deg + 540.0, 360.0) - 180.0;
         out.heading_deg = std::fmod(a.heading_deg + alpha * dh + 360.0, 360.0);
         return true;

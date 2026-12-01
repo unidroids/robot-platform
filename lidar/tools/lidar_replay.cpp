@@ -14,6 +14,7 @@
 
 #include "anchor_block_store.hpp"
 #include "calibration.hpp"
+#include "f9r_ubx_reader.hpp"
 #include "imu_deskewer.hpp"
 #include "l2_raw_reader.hpp"
 #include "lidar_odo_icp.hpp"
@@ -29,6 +30,7 @@ struct ReplayArgs {
     std::string raw_path;
     std::string calib_path;
     std::string logger_path;
+    std::string f9r_bin_path;
     std::string out_dir;
     double start_s = 0.0;        // Relative offset from start of raw file (s)
     double duration_s = 60.0;    // Duration to process (s)
@@ -53,6 +55,7 @@ bool parseArgs(int argc, char** argv, ReplayArgs& args) {
         if (a == "--raw") args.raw_path = need("--raw");
         else if (a == "--calib") args.calib_path = need("--calib");
         else if (a == "--logger") args.logger_path = need("--logger");
+        else if (a == "--f9r-bin") args.f9r_bin_path = need("--f9r-bin");
         else if (a == "--out-dir") args.out_dir = need("--out-dir");
         else if (a == "--start-s") args.start_s = std::stod(need("--start-s"));
         else if (a == "--duration-s") args.duration_s = std::stod(need("--duration-s"));
@@ -172,11 +175,48 @@ int main(int argc, char** argv) {
 
     OdmLogTimeline log_timeline;
     bool have_logger = false;
+    const bool use_f9r = !args.f9r_bin_path.empty();
     if (!args.logger_path.empty()) {
         have_logger = log_timeline.loadLoggerFile(
-            args.logger_path, std::max(0.0, win_start_mono_s - 10.0), win_end_mono_s + 5.0);
+            args.logger_path, std::max(0.0, win_start_mono_s - 10.0), win_end_mono_s + 5.0, use_f9r);
         std::cout << "[REPLAY] Logger loaded: " << log_timeline.odm.size() << " ODM, "
-                  << log_timeline.fusion.size() << " FUSION samples\n";
+                  << log_timeline.fusion.size() << " FUSION samples, "
+                  << log_timeline.gyro.size() << " GYRO samples\n";
+    }
+
+    F9rUbxTimeline f9r_timeline;
+    std::vector<BufferedImu> f9r_imus;
+    double f9r_fs_hz = 0.0, f9r_corr = 0.0, f9r_resid_ms = 0.0;
+    if (use_f9r) {
+        if (!have_logger || log_timeline.gyro.empty()) {
+            std::cerr << "--f9r-bin requires --logger with GYRO messages for time alignment\n";
+            return 1;
+        }
+        if (!f9r_timeline.loadUbxFile(args.f9r_bin_path)) {
+            std::cerr << "Failed to load F9R UBX file: " << args.f9r_bin_path << "\n";
+            return 1;
+        }
+        if (!f9r_timeline.alignToLoggerGyro(log_timeline.gyro, f9r_fs_hz, f9r_corr, f9r_resid_ms)) {
+            std::cerr << "Failed to time-align F9R UBX file to logger GYRO\n";
+            return 1;
+        }
+        std::cout << "[F9R] Aligned " << f9r_timeline.samples.size() << " samples: fs="
+                  << std::fixed << std::setprecision(4) << f9r_fs_hz
+                  << " Hz, corr=" << f9r_corr << ", max_resid=" << std::setprecision(2)
+                  << f9r_resid_ms << " ms\n";
+        for (std::size_t idx = 0; idx < f9r_timeline.samples.size(); ++idx) {
+            const auto& fs = f9r_timeline.samples[idx];
+            if (fs.mono_s >= preroll_mono_s && fs.mono_s <= win_end_mono_s + 2.0) {
+                BufferedImu bi{};
+                bi.host_s = fs.mono_s;
+                bi.cap_s = fs.mono_s;
+                bi.seq = static_cast<uint32_t>(idx);
+                bi.sample = f9r_timeline.toL2ImuSample(idx);
+                f9r_imus.push_back(bi);
+            }
+        }
+        std::cout << "[F9R] Window samples=" << f9r_imus.size()
+                  << ", init_calib=" << (f9r_timeline.has_init_calib ? "locked" : "none") << "\n";
     }
 
     // Reopen raw stream: collect initial quiet bias (from 3..18s if available) AND buffer window records.
@@ -246,10 +286,18 @@ int main(int argc, char** argv) {
              << "odm_x,odm_y,v_odm,gt_x,gt_y,gt_heading_deg,gt_hacc_mm,gt_pitch_deg,gt_roll_deg,"
              << "pos_err_m,odm_pos_err_m,heading_err_deg,path_len_m,inlier_ratio,rmse_m,"
              << "degen_trans,degen_rot,min_eig_t,min_eig_r,solve_ms,"
-             << "min_corridor_cor_m,min_corridor_clear_m,trav_cells,hazard_cells,obs_cells,spikes_filtered,boundaries\n";
+             << "min_corridor_cor_m,min_corridor_clear_m,trav_cells,hazard_cells,obs_cells,spikes_filtered,boundaries,"
+             << "gt_is_rtk,v_lidar,wheel_lidar_mismatch\n";
 
-    L2ImuTracker imu_tracker(calib.T_BL.R);
-    if (init_bias_cnt >= 200) {
+    L2ImuTracker imu_tracker(use_f9r ? Mat3d::identity() : calib.T_BL.R);
+    if (use_f9r) {
+        if (f9r_timeline.has_init_calib) {
+            imu_tracker.setInitialBiasL(f9r_timeline.init_gyro_bias_rad_s, true);
+            imu_tracker.enableAccelLeveling(true, f9r_timeline.init_pitch_rad, f9r_timeline.init_roll_rad);
+        } else {
+            imu_tracker.enableAccelLeveling(true, 0.0, 0.0);
+        }
+    } else if (init_bias_cnt >= 200) {
         Vec3d b = init_bias_sum / static_cast<double>(init_bias_cnt);
         imu_tracker.setInitialBiasL(b, true);
         std::cout << "[REPLAY] Stationary initial gyro bias locked from raw[3..18s]: ["
@@ -278,15 +326,27 @@ int main(int argc, char** argv) {
     int total_spikes = 0;
     int degen_trans_cnt = 0;
     int degen_rot_cnt = 0;
+    int mismatch_cnt = 0;
+    bool zupt_broken_by_motion = false;
+    int stat_probe_counter = 0;
+    int stat_still_streak = 0;
     double total_path_len_m = 0.0;
     SE3d prev_odo_pose = SE3d::identity();
 
     std::vector<double> solve_times;
     std::vector<double> pos_errors;
     std::vector<double> odm_errors;
+    std::vector<double> heading_errors;
     std::vector<double> err_at_50m;
     std::vector<double> err_at_100m;
     std::vector<double> attitude_err_deg;
+    struct RtkErrRec {
+        double mono_s = 0.0;
+        double pos_err_m = 0.0;
+        double odm_err_m = 0.0;
+        double heading_err_deg = 0.0;
+    };
+    std::vector<RtkErrRec> rtk_timeline;
 
     struct AnchorRec {
         uint64_t id = 0;
@@ -302,13 +362,14 @@ int main(int argc, char** argv) {
     double loop_min_rtk_err_m = 999.0;
     double last_loop_check_s = -1e9;
 
-    // Replay interleaved IMU and Point streams in chronological cap_s order.
+    // Replay interleaved IMU (L2 or F9R) and Point streams in chronological cap_s order.
+    const auto& active_imus = use_f9r ? f9r_imus : raw_imus;
     std::size_t imu_i = 0, pt_i = 0;
-    while (imu_i < raw_imus.size() || pt_i < raw_pts.size()) {
+    while (imu_i < active_imus.size() || pt_i < raw_pts.size()) {
         bool take_imu = (pt_i >= raw_pts.size()) ||
-                        (imu_i < raw_imus.size() && raw_imus[imu_i].cap_s <= raw_pts[pt_i].cap_s);
+                        (imu_i < active_imus.size() && active_imus[imu_i].cap_s <= raw_pts[pt_i].cap_s);
         if (take_imu) {
-            const auto& bi = raw_imus[imu_i++];
+            const auto& bi = active_imus[imu_i++];
             double v_odm = 0.0;
             bool odm_stat = false;
             bool got_odm = have_logger && log_timeline.interpolateOdm(bi.cap_s, v_odm, odm_stat);
@@ -337,29 +398,67 @@ int main(int argc, char** argv) {
             bool stat_now = false;
             bool have_odm_now = have_logger && log_timeline.interpolateOdm(t_ref, v_odm_now, stat_now);
 
+            // Cross-checked ZUPT (VS-Q2): never freeze blindly on wheels alone when IMU or LIDAR detects motion.
+            const bool odm_stat = (args.use_odm && have_odm_now && stat_now);
+            if (!odm_stat) {
+                zupt_broken_by_motion = false;
+                stat_probe_counter = 0;
+                stat_still_streak = 0;
+            }
+            bool zup_freeze = false;
+            const double omega_norm = imu_tracker.omegaAt(t_ref).norm();
+            if (odm_stat) {
+                if (omega_norm >= 0.025) {
+                    zup_freeze = false;
+                    stat_still_streak = 0;
+                } else if (zupt_broken_by_motion) {
+                    zup_freeze = false;
+                } else {
+                    ++stat_probe_counter;
+                    zup_freeze = ((stat_probe_counter % 5) != 0);
+                }
+            }
+
             std::vector<DeskewedPoint> deskewed;
             SE3d T_pred;
             MotionDeskewer::deskewWindow(
                 sweep_slices, t_prev_ref_s, t_ref, calib, imu_tracker,
-                have_logger ? &log_timeline : nullptr, args.use_odm,
+                have_logger ? &log_timeline : nullptr, args.use_odm && !zupt_broken_by_motion,
                 fallback_v_m_s, deskewed, T_pred);
 
-            // Apply ODM ZUPT freeze ONLY when use_odm is true (for fair --no-odm benchmark separation!).
-            bool zup_freeze = (args.use_odm && have_odm_now && stat_now);
             OdoStepResult odo = icp.processScan(deskewed, T_pred, true, zup_freeze);
+            if (odm_stat && !zup_freeze) {
+                const double d_trans = odo.delta_B.t.norm();
+                if (d_trans > 0.03) {
+                    zupt_broken_by_motion = true;
+                    stat_still_streak = 0;
+                } else if (d_trans < 0.012 && omega_norm < 0.02) {
+                    if (++stat_still_streak >= 5) {
+                        zupt_broken_by_motion = false;
+                    }
+                } else {
+                    stat_still_streak = 0;
+                }
+            }
             solve_times.push_back(odo.solve_ms);
             if (odo.degenerate_trans) ++degen_trans_cnt;
             if (odo.degenerate_rot) ++degen_rot_cnt;
 
             double dt_step = (t_prev_ref_s > 0.0) ? (t_ref - t_prev_ref_s) : 0.0;
+            double v_lidar = 0.0;
             if (dt_step > 0.01 && dt_step < 0.5) {
-                fallback_v_m_s = std::clamp(odo.delta_B.t.x / dt_step, -2.5, 3.0);
+                v_lidar = odo.delta_B.t.x / dt_step;
+                fallback_v_m_s = std::clamp(v_lidar, -2.5, 3.0);
             }
+            bool wheel_lidar_mismatch = (!odo.degenerate_trans && have_odm_now &&
+                                         std::fabs(v_lidar - v_odm_now) > 0.25);
+            if (wheel_lidar_mismatch) ++mismatch_cnt;
 
+            const bool dr_freeze = (odm_stat && omega_norm < 0.025);
             if (!have_prev_dr) {
                 have_prev_dr = true;
                 prev_dr_s = t_ref;
-            } else if (!zup_freeze) {
+            } else if (!dr_freeze) {
                 double v_use = have_odm_now ? v_odm_now : 0.0;
                 SE3d d_dr = imu_tracker.integrateMotion(prev_dr_s, t_ref, v_use);
                 T_odm_dr = T_odm_dr * d_dr;
@@ -416,7 +515,7 @@ int main(int argc, char** argv) {
                 odm_enu_x = c0 * T_odm_dr.t.x - s0 * T_odm_dr.t.y;
                 odm_enu_y = s0 * T_odm_dr.t.x + c0 * T_odm_dr.t.y;
 
-                if (gt.hAcc_mm < 50.0) {
+                if (gt.is_rtk && gt.hAcc_mm < 50.0) {
                     pos_err = std::hypot(odo_enu_x - gt_local_x, odo_enu_y - gt_local_y);
                     odm_err = std::hypot(odm_enu_x - gt_local_x, odm_enu_y - gt_local_y);
                     pos_errors.push_back(pos_err);
@@ -427,7 +526,11 @@ int main(int argc, char** argv) {
 
                 double odo_heading_deg = std::fmod(90.0 - (eff_yaw0 + odo_yaw) * kRadToDeg + 720.0, 360.0);
                 head_err = headingDiffDeg(odo_heading_deg, gt.heading_deg);
-                attitude_err_deg.push_back(std::fabs(imu_tracker.currentPitchDeg() - gt.pitch_deg));
+                if (gt.is_rtk && gt.hAcc_mm < 50.0) {
+                    heading_errors.push_back(std::fabs(head_err));
+                    rtk_timeline.push_back({t_ref, pos_err, odm_err, std::fabs(head_err)});
+                }
+                attitude_err_deg.push_back(std::fabs(-imu_tracker.currentPitchDeg() - gt.pitch_deg));
             }
 
             if (args.test_anchors) {
@@ -503,7 +606,8 @@ int main(int argc, char** argv) {
                      << surf_res.min_corridor_dist_cor_m << "," << surf_res.min_corridor_clearance_m << ","
                      << surf_res.traversable_cells << "," << surf_res.hazard_cells << ","
                      << surf_res.obstacle_cells << "," << surf_res.slice_spikes_filtered << ","
-                     << surf_res.boundary_points.size() << "\n";
+                     << surf_res.boundary_points.size() << ","
+                     << (gt.is_rtk ? 1 : 0) << "," << v_lidar << "," << (wheel_lidar_mismatch ? 1 : 0) << "\n";
 
             if (args.dump_patch_every > 0 && (frame_idx % args.dump_patch_every == 0)) {
                 std::ostringstream fn;
@@ -549,17 +653,51 @@ int main(int argc, char** argv) {
     double e50 = mean_of(err_at_50m);
     double e100 = mean_of(err_at_100m);
     double pitch_mae = mean_of(attitude_err_deg);
+    double head_med_deg = pct(heading_errors, 0.50);
+
+    // Measure old fusion DR jump across GPS dropouts + post-dropout RTK residual error.
+    double fusion_dr_jump_m = 0.0;
+    double last_dropout_recovery_s = -1.0;
+    if (have_logger && log_timeline.fusion.size() >= 2) {
+        for (std::size_t i = 1; i < log_timeline.fusion.size(); ++i) {
+            const auto& prev = log_timeline.fusion[i - 1];
+            const auto& cur = log_timeline.fusion[i];
+            if (cur.mono_s < win_start_mono_s || cur.mono_s > win_end_mono_s) continue;
+            if ((prev.is_dr || prev.hAcc_mm > 100.0) && cur.is_rtk) {
+                double step = std::hypot(cur.enu_x_m - prev.enu_x_m, cur.enu_y_m - prev.enu_y_m);
+                fusion_dr_jump_m = std::max(fusion_dr_jump_m, step);
+                last_dropout_recovery_s = cur.mono_s;
+            }
+        }
+    }
+    std::vector<double> post_odo_errs, post_odm_errs;
+    const double post_since_s = (last_dropout_recovery_s > 0.0)
+                                    ? last_dropout_recovery_s
+                                    : (win_end_mono_s - 15.0);
+    for (const auto& rec : rtk_timeline) {
+        if (rec.mono_s >= post_since_s) {
+            post_odo_errs.push_back(rec.pos_err_m);
+            post_odm_errs.push_back(rec.odm_err_m);
+        }
+    }
+    double post_odo_med_m = pct(post_odo_errs, 0.50);
+    double post_odm_med_m = pct(post_odm_errs, 0.50);
 
     std::cout << "=== REPLAY SUMMARY (" << args.out_dir << ") ===\n"
-              << "  frames=" << frame_idx << ", use_odm=" << (args.use_odm ? 1 : 0)
+              << "  imu_source=" << (use_f9r ? "f9r" : "l2")
+              << ", frames=" << frame_idx << ", use_odm=" << (args.use_odm ? 1 : 0)
               << ", unburst=" << (args.unburst ? 1 : 0)
               << ", path_len=" << std::fixed << std::setprecision(2) << total_path_len_m << " m\n"
               << "  solve_ms: median=" << med_solve << " ms, p95=" << p95_solve << " ms\n"
               << "  degeneracy: trans=" << degen_trans_cnt << "/" << frame_idx
-              << ", rot=" << degen_rot_cnt << "/" << frame_idx << "\n"
+              << ", rot=" << degen_rot_cnt << "/" << frame_idx
+              << ", wheel_lidar_mismatch=" << mismatch_cnt << "/" << frame_idx << "\n"
               << "  RTK pos error: median=" << med_err << " m, max=" << max_err
               << " m, final=" << final_err << " m (ODM DR final=" << odm_final_err << " m)\n"
-              << "  err@50m=" << e50 << " m, err@100m=" << e100 << " m, pitch_MAE=" << pitch_mae << " deg\n";
+              << "  post_dropout_med: lidar_odo=" << post_odo_med_m << " m, odm_dr=" << post_odm_med_m
+              << " m, old_fusion_dr_jump=" << fusion_dr_jump_m << " m\n"
+              << "  err@50m=" << e50 << " m, err@100m=" << e100
+              << " m, head_med=" << head_med_deg << " deg, pitch_MAE=" << pitch_mae << " deg\n";
     if (args.test_anchors) {
         std::cout << "  anchors saved=" << saved_anchors.size()
                   << ", perturbed re-match=" << anchor_match_ok << "/" << anchor_match_total
@@ -569,6 +707,10 @@ int main(int argc, char** argv) {
 
     std::ofstream sum_json(args.out_dir + "/summary.json");
     sum_json << "{\n"
+             << "  \"imu_source\": \"" << (use_f9r ? "f9r" : "l2") << "\",\n"
+             << "  \"f9r_fs_hz\": " << f9r_fs_hz << ",\n"
+             << "  \"f9r_corr\": " << f9r_corr << ",\n"
+             << "  \"f9r_max_resid_ms\": " << f9r_resid_ms << ",\n"
              << "  \"frames\": " << frame_idx << ",\n"
              << "  \"use_odm\": " << (args.use_odm ? "true" : "false") << ",\n"
              << "  \"unburst\": " << (args.unburst ? "true" : "false") << ",\n"
@@ -577,12 +719,17 @@ int main(int argc, char** argv) {
              << "  \"solve_ms_p95\": " << p95_solve << ",\n"
              << "  \"degen_trans_count\": " << degen_trans_cnt << ",\n"
              << "  \"degen_rot_count\": " << degen_rot_cnt << ",\n"
+             << "  \"mismatch_count\": " << mismatch_cnt << ",\n"
              << "  \"rtk_err_median_m\": " << med_err << ",\n"
              << "  \"rtk_err_max_m\": " << max_err << ",\n"
              << "  \"rtk_err_final_m\": " << final_err << ",\n"
              << "  \"odm_dr_err_final_m\": " << odm_final_err << ",\n"
+             << "  \"post_dropout_rtk_err_median_m\": " << post_odo_med_m << ",\n"
+             << "  \"post_dropout_odm_err_median_m\": " << post_odm_med_m << ",\n"
+             << "  \"fusion_dr_jump_m\": " << fusion_dr_jump_m << ",\n"
              << "  \"err_at_50m\": " << e50 << ",\n"
              << "  \"err_at_100m\": " << e100 << ",\n"
+             << "  \"heading_err_median_deg\": " << head_med_deg << ",\n"
              << "  \"pitch_mae_deg\": " << pitch_mae << ",\n"
              << "  \"anchors_saved\": " << saved_anchors.size() << ",\n"
              << "  \"anchor_match_ok\": " << anchor_match_ok << ",\n"

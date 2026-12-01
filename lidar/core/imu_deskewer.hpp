@@ -33,6 +33,7 @@ struct LeveledSlice {
 struct DeskewedPoint {
     Vec3d p_B{};           // Deskewed point in CoR frame B at reference timestamp t_ref.
     float intensity = 0.0f;
+    int32_t t_offset_ns = 0; // Offset (t_point - t_ref) in ns for B6-Q3 SHM Age channel compatibility.
     bool in_self_mask = false;
 };
 
@@ -51,6 +52,12 @@ public:
         bias_locked_ = lock;
         bias_count_ = lock ? 100 : 0;
         bias_sum_L_ = lock ? (bias_L * 100.0) : Vec3d{0.0, 0.0, 0.0};
+    }
+
+    void enableAccelLeveling(bool enable, double pitch_bias_rad = 0.0, double roll_bias_rad = 0.0) {
+        accel_leveling_ = enable;
+        pitch_bias_rad_ = pitch_bias_rad;
+        roll_bias_rad_ = roll_bias_rad;
     }
 
     void reset() {
@@ -77,20 +84,39 @@ public:
                         bias_locked_ = true;
                     }
                 }
-            } else {
+            } else if (!accel_leveling_) {
+                // Online bias adaptation only for drifting IMUs (L2); keep calibrated F9R bias locked.
                 Vec3d diff = sample.gyro_L - bias_L_;
-                if (diff.norm() < 0.08) {
+                if (diff.norm() < 0.015) {
                     bias_L_ = bias_L_ * 0.995 + sample.gyro_L * 0.005;
                 }
             }
         }
 
         Vec3d omega_B = R_BL_ * (sample.gyro_L - bias_L_);
+        Vec3d acc_B = R_BL_ * sample.accel_L;
+        const double acc_norm = acc_B.norm();
 
-        if (last_imu_s_ > 0.0) {
+        if (last_imu_s_ < 0.0 && accel_leveling_ && std::fabs(acc_norm - 9.81) < 1.8) {
+            roll_rad_ = std::clamp(std::atan2(acc_B.y, acc_B.z) - roll_bias_rad_,
+                                   -35.0 * kDegToRad, 35.0 * kDegToRad);
+            pitch_rad_ = std::clamp(-std::atan2(acc_B.x, std::hypot(acc_B.y, acc_B.z)) - pitch_bias_rad_,
+                                    -35.0 * kDegToRad, 35.0 * kDegToRad);
+        } else if (last_imu_s_ > 0.0) {
             double dt = sample.mono_s - last_imu_s_;
             if (dt > 0.0 && dt < 0.10) {
-                if (odm_stationary && omega_B.norm() < 0.05) {
+                if (accel_leveling_ && std::fabs(acc_norm - 9.81) < 1.8) {
+                    double acc_roll = std::atan2(acc_B.y, acc_B.z) - roll_bias_rad_;
+                    double acc_pitch = -std::atan2(acc_B.x, std::hypot(acc_B.y, acc_B.z)) - pitch_bias_rad_;
+                    constexpr double kAlpha = 0.985;
+                    roll_rad_ = std::clamp(kAlpha * (roll_rad_ + omega_B.x * dt) + (1.0 - kAlpha) * acc_roll,
+                                           -35.0 * kDegToRad, 35.0 * kDegToRad);
+                    pitch_rad_ = std::clamp(kAlpha * (pitch_rad_ + omega_B.y * dt) + (1.0 - kAlpha) * acc_pitch,
+                                            -35.0 * kDegToRad, 35.0 * kDegToRad);
+                    if (!odm_stationary || std::fabs(omega_B.z) >= 0.05) {
+                        yaw_gyro_rad_ += omega_B.z * dt;
+                    }
+                } else if (odm_stationary && omega_B.norm() < 0.05) {
                     // Gently relax roll/pitch toward neutral horizon when fully stopped on flat ground.
                     const double decay_stat = std::exp(-dt / 4.0);
                     roll_rad_ *= decay_stat;
@@ -206,6 +232,9 @@ private:
     double pitch_rad_ = 0.0;
     double yaw_gyro_rad_ = 0.0;
     double last_imu_s_ = -1.0;
+    bool accel_leveling_ = false;
+    double pitch_bias_rad_ = 0.0;
+    double roll_bias_rad_ = 0.0;
 };
 
 class MotionDeskewer {
@@ -344,6 +373,7 @@ public:
                 DeskewedPoint dp;
                 dp.p_B = T_pt.transformPoint(p_B);
                 dp.intensity = static_cast<float>(s.intensity);
+                dp.t_offset_ns = static_cast<int32_t>(std::llround((s.t_abs_s - t_ref) * 1e9));
                 dp.in_self_mask = false;
                 out_points.push_back(dp);
             }

@@ -10,8 +10,6 @@
 
 #include "lidar_controller.hpp"   // náš wrapper
 #include "lidar_publisher.hpp"
-#include "collisions/collision_service.hpp"
-#include "traversability/traversability_service.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -36,8 +34,6 @@ constexpr const char *kBindAddr = "127.0.0.1";
 // ------------------------------------------------------
 static LidarController lidar;          // jediná instance (safe)
 static LidarPublisher lidar_pub(&lidar);
-static CollisionService collision_service(&lidar);           // služba LIDAR-COLLISIONS (port 9222)
-static TraversabilityService traversability_service(&lidar); // služba LIDAR-TRAVERSABILITY (port 9223)
 
 std::atomic<bool> shutting_down{false};
 std::atomic<int>  listen_fd{-1};
@@ -68,10 +64,7 @@ void stop_listener() {
 }
 
 bool can_shutdown_all() {
-    bool lidar_active = lidar.isRunning();
-    bool kolize_active = collision_service.isEvaluating();
-    bool trav_active = traversability_service.isEvaluating();
-    return !(lidar_active || kolize_active || trav_active);
+    return !lidar.isRunning();
 }
 
 // ------------------------------------------------------
@@ -168,8 +161,6 @@ void handle_client(int sock) {
                     send_line(sock, "SHUTTING DOWN");
                     shutting_down.store(true);
                     lidar.stop();
-                    collision_service.stop();
-                    traversability_service.stop();
                     stop_listener();
                     break;
                 }
@@ -206,21 +197,6 @@ int main() {
 
     lidar_pub.start();
 
-    auto trigger_shutdown = []{
-        shutting_down.store(true);
-        stop_listener();
-    };
-
-    // Spuštění TCP serveru pro LIDAR-COLLISIONS na portu 9222
-    collision_service.setCanShutdownCallback(can_shutdown_all);
-    collision_service.setShutdownCallback(trigger_shutdown);
-    collision_service.startServer();
-
-    // Spuštění TCP serveru pro LIDAR-TRAVERSABILITY na portu 9223
-    traversability_service.setCanShutdownCallback(can_shutdown_all);
-    traversability_service.setShutdownCallback(trigger_shutdown);
-    traversability_service.startServer();
-
     while (!shutting_down.load()) {
         sockaddr_in cli{}; socklen_t len=sizeof(cli);
         int cs = accept(listen_sock, (sockaddr*)&cli, &len);
@@ -230,8 +206,6 @@ int main() {
 
     close_all_clients();
     lidar_pub.stop();
-    collision_service.stop();
-    traversability_service.stop();
     std::cout << "🛑 robot-lidar server ukončen." << std::endl;
     return 0;
 }

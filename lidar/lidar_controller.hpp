@@ -33,6 +33,7 @@
 #include "imu_buffer.hpp"
 #include "imu_stats.hpp"
 #include "raw_logger.hpp"
+#include "core/shm_ring.hpp"
 
 namespace unilidar = unilidar_sdk2;
 
@@ -85,6 +86,15 @@ public:
 
             point_buffer_.clear();
             imu_buffer_.clear();
+
+#ifdef __linux__
+            if (!raw_shm_.isOpen()) {
+                if (!raw_shm_.openPosix(lidar_core::kRawLidarShmName, true, lidar_core::kRawShmMagic)) {
+                    std::cerr << "[LIDAR] Warning: failed to open POSIX SHM "
+                              << lidar_core::kRawLidarShmName << std::endl;
+                }
+            }
+#endif
 
             running_.store(true, std::memory_order_relaxed);
         } // lock uvolněn
@@ -167,6 +177,14 @@ public:
 
     const LidarPointBuffer& getPointBuffer() const {
         return point_buffer_;
+    }
+
+    uint64_t latestRawSeq() const noexcept {
+        return raw_seq_.load(std::memory_order_acquire);
+    }
+
+    uint64_t latestRawTsNs() const noexcept {
+        return raw_ts_ns_.load(std::memory_order_relaxed);
     }
 
     bool getReflectivityImage(std::string &saved_path_out) {
@@ -313,10 +331,12 @@ private:
             if (type == LIDAR_POINT_DATA_PACKET_TYPE) {
                 const auto& pkt = reader_.getPointPacket();
                 raw_logger.writePointPacket(pkt, mono_ts_ns);
+                publishRawToShm(1u, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), mono_ts_ns);
                 processCloudData();
             } else if (type == LIDAR_IMU_DATA_PACKET_TYPE) {
                 const auto& pkt = reader_.getImuPacket();
                 raw_logger.writeImuPacket(pkt, mono_ts_ns);
+                publishRawToShm(2u, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), mono_ts_ns);
                 processIMUData();
             } else if (type == LIDAR_VERSION_PACKET_TYPE) {
                 const auto& pkt = reader_.getVersionPacket();
@@ -324,6 +344,25 @@ private:
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+        }
+    }
+
+    void publishRawToShm(uint8_t record_type,
+                         const uint8_t* data,
+                         std::size_t size_bytes,
+                         uint64_t mono_ts_ns) noexcept {
+        if (!raw_shm_.isOpen() || data == nullptr || size_bytes > sizeof(lidar_core::RawLidarSlot::payload)) {
+            return;
+        }
+        uint64_t seq = raw_shm_.writeSlot([&](lidar_core::RawLidarSlot& dst, uint64_t) {
+            dst.mono_ts_ns = mono_ts_ns;
+            dst.record_type = record_type;
+            dst.payload_size = static_cast<uint32_t>(size_bytes);
+            std::memcpy(dst.payload, data, size_bytes);
+        });
+        if (seq > 0) {
+            raw_ts_ns_.store(mono_ts_ns, std::memory_order_relaxed);
+            raw_seq_.store(seq, std::memory_order_release);
         }
     }
 
@@ -336,6 +375,10 @@ private:
     LidarCalibrator  calibrator_;
     LidarReader      reader_;
     std::thread      worker_;
+
+    lidar_core::ShmRingAccessor<lidar_core::RawLidarRingShm> raw_shm_;
+    std::atomic<uint64_t> raw_seq_{0};
+    std::atomic<uint64_t> raw_ts_ns_{0};
 
     LidarPointBuffer      point_buffer_;
     LidarDistanceEvaluator distance_evaluator_;

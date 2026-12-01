@@ -11,7 +11,6 @@
 #include <Eigen/Dense>
 
 #include "unitree_lidar_utilities.h"  // PointCloudUnitree
-#include "ply_logger.hpp"
 
 // Ring buffer transformovaných LiDAR bodů (po aplikaci T_CL a ignore-boxu).
 // Drží data v centimetrech (stejně jako původní LidarPointProcessing).
@@ -47,9 +46,9 @@ public:
 
     static constexpr std::size_t kCapacity = 1u << 16; // 65536 bodů
 
-    explicit LidarPointBuffer(std::string base_dir = "/data/robot/lidar")
-        : ply_logger_(std::move(base_dir))
-    {}
+    explicit LidarPointBuffer(std::string base_dir = "/data/robot/lidar") {
+        (void)base_dir;
+    }
 
     void setCalibrationAvailable(bool enabled) { has_calibration_ = enabled; }
     void setMask(const Mask &mask) { mask_ = mask; mask_.enabled = true; }
@@ -207,10 +206,6 @@ private:
             ++size_;
         }
         total_written_.fetch_add(1, std::memory_order_release);
-
-        if (size_ == kCapacity && head_ == 0) {
-            ply_logger_.dump(buffer_.data(), kCapacity);
-        }
     }
 
     Mask mask_{};
@@ -220,5 +215,4 @@ private:
     std::uint16_t head_{0};
     std::size_t   size_{0};
     std::atomic<uint64_t> total_written_{0};
-    PLYLogger<Sample> ply_logger_;
 };

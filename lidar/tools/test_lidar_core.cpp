@@ -1,18 +1,23 @@
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <vector>
 
 #include "anchor_block_store.hpp"
 #include "calibration.hpp"
+#include "f9r_ubx_reader.hpp"
 #include "imu_deskewer.hpp"
 #include "l2_raw_reader.hpp"
 #include "lidar_odo_icp.hpp"
+#include "lidar_proc_engine.hpp"
 #include "math3d.hpp"
 #include "odm_log_reader.hpp"
+#include "shm_ring.hpp"
 #include "surface_analyzer.hpp"
 
 using namespace lidar_core;
@@ -309,6 +314,218 @@ void testAnchorBlockStore() {
     fs::remove_all(dir);
 }
 
+void testF9rUbxReader() {
+    std::cout << "[TEST] F9rUbxTimeline UBX-ESF-RAW decode, sTtag wrap & logger alignment...\n";
+    namespace fs = std::filesystem;
+    fs::path bin_path = fs::temp_directory_path() / "test_f9r_esf_raw.bin";
+
+    constexpr double kTrueFs = 111.3888;
+    constexpr double kTrueT0 = 227.95;
+    constexpr int kN = 1800; // ~16.16 s (2.2s stationary + 14s varied turning)
+    uint32_t sttag = 0xFFFFFF00u; // Force 32-bit wrap-around very early!
+
+    auto appendU16 = [](std::vector<uint8_t>& b, uint16_t v) {
+        b.push_back(static_cast<uint8_t>(v & 0xFF));
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    };
+    auto appendU32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        b.push_back(static_cast<uint8_t>(v & 0xFF));
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        b.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+        b.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    };
+    auto trueGzDeg = [](double t_rel) -> double {
+        if (t_rel < 2.5) return 0.0;
+        return 25.0 * std::sin(1.7 * (t_rel - 2.5)) + 12.0 * std::cos(3.1 * (t_rel - 2.5));
+    };
+
+    std::vector<uint8_t> raw;
+    raw.reserve(kN * 70);
+    for (int k = 0; k < kN; ++k) {
+        double t_rel = static_cast<double>(k) / kTrueFs;
+        double gz_deg = trueGzDeg(t_rel) - 0.14; // include negative/stationary gyro bias
+        double gx_deg = -0.60;
+        double gy_deg = 0.25;
+        double ax = 0.20, ay = -0.15, az = 9.81;
+
+        std::vector<uint8_t> pl(4, 0);
+        auto addField = [&](uint8_t dtype, int32_t df) {
+            uint32_t word = (static_cast<uint32_t>(dtype) << 24) | (static_cast<uint32_t>(df) & 0x00FFFFFFu);
+            appendU32(pl, word);
+            appendU32(pl, sttag);
+        };
+        addField(14, static_cast<int32_t>(std::llround(gx_deg * 4096.0)));
+        addField(13, static_cast<int32_t>(std::llround(gy_deg * 4096.0)));
+        addField(5,  static_cast<int32_t>(std::llround(gz_deg * 4096.0)));
+        addField(16, static_cast<int32_t>(std::llround(ax * 1024.0)));
+        addField(17, static_cast<int32_t>(std::llround(ay * 1024.0)));
+        addField(18, static_cast<int32_t>(std::llround(az * 1024.0)));
+
+        std::vector<uint8_t> frame;
+        frame.push_back(0xB5);
+        frame.push_back(0x62);
+        frame.push_back(0x10);
+        frame.push_back(0x03);
+        appendU16(frame, static_cast<uint16_t>(pl.size()));
+        frame.insert(frame.end(), pl.begin(), pl.end());
+        uint8_t cka = 0, ckb = 0;
+        for (std::size_t j = 2; j < frame.size(); ++j) {
+            cka = static_cast<uint8_t>(cka + frame[j]);
+            ckb = static_cast<uint8_t>(ckb + cka);
+        }
+        frame.push_back(cka);
+        frame.push_back(ckb);
+        raw.insert(raw.end(), frame.begin(), frame.end());
+
+        sttag += 384u; // overflows 32-bit cleanly
+    }
+
+    {
+        std::ofstream ofs(bin_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+
+    F9rUbxTimeline tl;
+    CHECK(tl.loadUbxFile(bin_path.string()));
+    CHECK(tl.samples.size() == static_cast<std::size_t>(kN));
+    CHECK(tl.has_init_calib);
+    CHECK(std::fabs(tl.init_gyro_bias_rad_s.z * kRadToDeg - (-0.14)) < 0.02);
+    CHECK(tl.samples.back().sttag_unwrapped > (uint64_t(1) << 32));
+
+    // Synthesize 20 Hz logger GYRO with opposite sign (-gz_deg) starting at t = 228.5 s
+    std::vector<LoggerGyroSample> lg;
+    for (int j = 0; j < 280; ++j) {
+        double ts = 228.5 + j * 0.05;
+        double t_rel = ts - kTrueT0;
+        LoggerGyroSample gs{};
+        gs.mono_s = ts;
+        gs.ts_s = ts;
+        gs.wz_deg_s = -(trueGzDeg(t_rel)); // light_fusion orientation_sign = -1
+        lg.push_back(gs);
+    }
+
+    double fs_fit = 0.0, corr_fit = 0.0, max_resid = 999.0;
+    CHECK(tl.alignToLoggerGyro(lg, fs_fit, corr_fit, max_resid));
+    std::cout << "  F9r align: fs=" << fs_fit << " Hz, corr=" << corr_fit
+              << ", max_resid=" << max_resid << " ms\n";
+    CHECK(std::fabs(fs_fit - kTrueFs) < 0.15);
+    CHECK(corr_fit > 0.99);
+    CHECK(max_resid < 2.5);
+    // Check aligned sample time near k = 1000
+    double expected_t1000 = kTrueT0 + 1000.0 / kTrueFs;
+    CHECK(std::fabs(tl.samples[1000].mono_s - expected_t1000) < 0.015);
+
+    fs::remove(bin_path);
+}
+
+void testShmRingsAndProcEngine() {
+    std::cout << "[TEST] ShmRingAccessor (raw + deskewed seqlock) & LidarProcEngine end-to-end...\n";
+    auto raw_ring = std::make_unique<RawLidarRingShm>();
+    auto desk_ring = std::make_unique<DeskewedLidarRingShm>();
+
+    ShmRingAccessor<RawLidarRingShm> raw_writer, raw_reader;
+    CHECK(raw_writer.attachMemory(raw_ring.get(), true, kRawShmMagic));
+    CHECK(raw_reader.attachMemory(raw_ring.get(), false, kRawShmMagic));
+
+    ShmRingAccessor<DeskewedLidarRingShm> desk_writer, desk_reader;
+    CHECK(desk_writer.attachMemory(desk_ring.get(), true, kDeskewShmMagic));
+    CHECK(desk_reader.attachMemory(desk_ring.get(), false, kDeskewShmMagic));
+
+    // Verify ring overwrite semantics over 40 writes (capacity = 32)
+    auto read_slot = std::make_unique<DeskewedScanSlot>();
+    for (uint64_t i = 1; i <= 40; ++i) {
+        desk_writer.writeSlot([&](DeskewedScanSlot& s, uint64_t) {
+            s.t_ref_ns = i * 100000000ULL;
+            s.point_num = 1;
+            s.points[0] = {1.0f, 2.0f, 3.0f, 42.0f, -15000000};
+            s.surface.traversable_cells = static_cast<uint32_t>(i);
+        });
+    }
+    CHECK(!desk_reader.readSlot(1, *read_slot)); // Must report overwritten
+    CHECK(desk_reader.readSlot(40, *read_slot));
+    CHECK(read_slot->t_ref_ns == 4000000000ULL);
+    CHECK(read_slot->points[0].t_offset_ns == -15000000);
+    CHECK(read_slot->points[0].intensity == 42.0f);
+    CHECK(read_slot->surface.traversable_cells == 40u);
+
+    // Re-init fresh rings for end-to-end LidarProcEngine pass
+    CHECK(raw_writer.attachMemory(raw_ring.get(), true, kRawShmMagic));
+    CHECK(desk_writer.attachMemory(desk_ring.get(), true, kDeskewShmMagic));
+
+    RobotLidarCalibration calib{};
+    calib.T_CL = SE3d::identity();
+    calib.T_CL.t = {0.0, 0.0, 0.80};
+    calib.rebuildT_BL();
+
+    LidarProcEngine engine(0.080); // 80 ms sweep for unit test
+    engine.init(calib);
+
+    // Feed 20 Hz F9R batch + ODM at t = 100.0 .. 100.25 s
+    CHECK(engine.pushOdmJson("{\"left_speed\":1050.0,\"right_speed\":1050.0,\"left_steps\":10,\"right_steps\":10,\"host_mono_ns\":100000000000}", 100.0));
+    CHECK(engine.pushOdmJson("{\"left_speed\":1050.0,\"right_speed\":1050.0,\"left_steps\":20,\"right_steps\":20,\"host_mono_ns\":100100000000}", 100.1));
+    CHECK(engine.pushF9rGyroJson(
+        "{\"ts\":100.09,\"wz\":0.0,\"bias_deg_s\":[0.0,0.0,0.0],\"pitch_bias\":0.0,\"roll_bias\":0.0,"
+        "\"batch\":[[100.00,0.0,0.0,0.0,0.0,0.0,9.81],[100.04,0.0,0.0,0.0,0.0,0.0,9.81],[100.09,0.0,0.0,0.0,0.0,0.0,9.81],[100.18,0.0,0.0,0.0,0.0,0.0,9.81]]}",
+        100.18));
+
+    // Write 25 synthetic point slices (spanning 125 ms -> 25 * 5 ms) through RawLidarRingShm -> LidarProcEngine
+    int emitted_scans = 0;
+    ProcStepOutput last_out;
+    auto raw_buf = std::make_unique<RawLidarSlot>();
+    for (int s = 0; s < 25; ++s) {
+        L2PointPacket pkt{};
+        std::memset(&pkt, 0, sizeof(pkt));
+        pkt.data.info.seq = static_cast<uint32_t>(s);
+        pkt.data.param.range_scale = 0.001f;
+        pkt.data.param.range_bias = 0.0f;
+        pkt.data.param.beta_angle = 0.0f;
+        pkt.data.param.xi_angle = 0.0f;
+        pkt.data.param.a_axis_dist = 0.0f;
+        pkt.data.param.b_axis_dist = 0.0f;
+        pkt.data.scan_period = 0.005f;
+        pkt.data.range_min = 0.3f;
+        pkt.data.range_max = 30.0f;
+        pkt.data.angle_min = -0.35f;
+        pkt.data.angle_increment = 0.008f;
+        pkt.data.time_increment = 0.005f / 120.0f;
+        pkt.data.com_horizontal_angle_start = -1.2f + static_cast<float>(s) * 0.10f;
+        pkt.data.com_horizontal_angle_step = 0.02f;
+        pkt.data.point_num = 120u;
+        for (uint32_t j = 0; j < 120u; ++j) {
+            pkt.data.ranges[j] = static_cast<uint16_t>(2200 + (j % 40) * 80); // 2.2 .. 5.4 m
+            pkt.data.intensities[j] = 77u;
+        }
+        uint64_t ts_ns = 100005000000ULL + static_cast<uint64_t>(s) * 5000000ULL;
+        uint64_t rseq = raw_writer.writeSlot([&](RawLidarSlot& dst, uint64_t) {
+            dst.mono_ts_ns = ts_ns;
+            dst.record_type = 1u;
+            dst.payload_size = sizeof(L2PointPacket);
+            std::memcpy(dst.payload, &pkt, sizeof(pkt));
+        });
+        CHECK(raw_reader.readSlot(rseq, *raw_buf));
+        ProcStepOutput step_out;
+        if (engine.processRawSlot(*raw_buf, &desk_writer, step_out)) {
+            ++emitted_scans;
+            last_out = step_out;
+        }
+    }
+
+    CHECK(emitted_scans >= 1);
+    CHECK(last_out.used_f9r_imu);
+    CHECK(last_out.odo_json.find("\"used_f9r_imu\":true") != std::string::npos);
+    CHECK(last_out.surface_json.find("\"shm_seq\":") != std::string::npos);
+    uint64_t latest_seq = 0;
+    CHECK(desk_reader.readLatest(latest_seq, *read_slot));
+    CHECK(latest_seq == last_out.deskew_seq);
+    CHECK(read_slot->point_num > 100u);
+    CHECK((read_slot->flags & kFlagUsedF9rImu) != 0u);
+    CHECK(read_slot->points[0].t_offset_ns < 0);
+    CHECK(read_slot->points[0].intensity == 77.0f);
+    std::cout << "  End-to-end ProcEngine: emitted=" << emitted_scans
+              << ", points=" << read_slot->point_num
+              << ", t_offset_ns[0]=" << read_slot->points[0].t_offset_ns << "\n";
+}
+
 } // namespace
 
 int main() {
@@ -317,6 +534,8 @@ int main() {
     testSyntheticIcpAndDegeneracy();
     testSurfaceAnalyzer();
     testAnchorBlockStore();
+    testF9rUbxReader();
+    testShmRingsAndProcEngine();
     if (g_failures == 0) {
         std::cout << "ALL UNIT TESTS PASSED\n";
         return 0;

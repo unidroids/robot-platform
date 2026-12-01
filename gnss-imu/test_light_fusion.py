@@ -221,6 +221,46 @@ class TestLightFusion(unittest.TestCase):
             with open(tx_path, "rb") as f:
                 self.assertEqual(f.read(), test_tx_bytes)
 
+    def test_raw_batch_collection_and_pop(self):
+        fusion = LightFusion(orientation_sign=-1.0)
+        fusion.bias_z = 0.0
+        t = 10.0
+        for i in range(6):
+            fusion.update_sample(
+                gyroX=1.0 + i, gyroY=-2.0, gyroZ=-15.0,
+                accX=0.1, accY=0.2, accZ=9.81,
+                sTtag=1000 + i * 384, rx_mono=t + i * 0.00898
+            )
+        res = fusion.pop_20hz_with_batch()
+        ts, delta_yaw, wz, samples, pitch, roll, ax, ay, az, batch, bias_xyz, mount_deg = res
+        self.assertEqual(samples, 6)
+        self.assertEqual(len(batch), 6)
+        self.assertAlmostEqual(batch[0][1], 1.0, places=3)
+        self.assertAlmostEqual(batch[5][1], 6.0, places=3)
+        self.assertAlmostEqual(batch[0][3], -15.0, places=3)  # raw RH gyroZ before orientation_sign
+        self.assertAlmostEqual(wz, 15.0, places=2)
+        # Druhy pop musi vratit prazdnou davku
+        res2 = fusion.pop_20hz_with_batch()
+        self.assertEqual(res2[3], 0)
+        self.assertEqual(len(res2[9]), 0)
+
+        # Kontrola zastropovani delky davky proti preteceni pri vypadku konzumenta
+        for k in range(50):
+            fusion.update_sample(0.0, 0.0, 0.0, 0.0, 0.0, 9.81, 2000 + k * 384, 20.0 + k * 0.009)
+        res3 = fusion.pop_20hz_with_batch()
+        self.assertLessEqual(len(res3[9]), 32)
+
+    def test_three_axis_bias_calibration(self):
+        fusion = LightFusion(orientation_sign=-1.0)
+        fusion.start_calibration()
+        for k in range(50):
+            fusion.update_sample(-0.6, 0.35, -0.14, 0.0, 0.0, 9.81, 100 + k * 384, 1.0 + k * 0.009)
+        ok, msg = fusion.finish_calibration()
+        self.assertTrue(ok, msg)
+        self.assertAlmostEqual(fusion.bias_x, -0.6, places=3)
+        self.assertAlmostEqual(fusion.bias_y, 0.35, places=3)
+        self.assertAlmostEqual(fusion.bias_z, -0.14, places=3)
+
 
 if __name__ == '__main__':
     unittest.main()

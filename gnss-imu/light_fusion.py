@@ -24,14 +24,17 @@ class LightFusion:
 
         # Kalibrace
         self.is_calibrating = False
+        self.bias_x = 0.0
+        self.bias_y = 0.0
         self.bias_z = 0.0
         self.pitch_bias = 0.0
         self.roll_bias = 0.0
         self.gravity_norm = 9.81
         self._calib_gyro_samples: List[float] = []
+        self._calib_gyro3_samples: List[Tuple[float, float, float]] = []
         self._calib_acc_samples: List[Tuple[float, float, float]] = []
 
-        # Stav integrace (100 Hz)
+        # Stav integrace (100 Hz / 111.4 Hz)
         self._last_sTtag: Optional[int] = None
         self._last_rx_mono: Optional[float] = None
         self._accumulated_delta_yaw: float = 0.0
@@ -39,6 +42,8 @@ class LightFusion:
         self._latest_ts: float = 0.0
         self._sample_count: int = 0
         self._total_samples: int = 0
+        self._raw_batch: List[List[float]] = []
+        self._raw_batch_cap: int = 32
 
         # Stav náklonu (pitch, roll) a zrychlení
         self._pitch: Optional[float] = None
@@ -52,11 +57,13 @@ class LightFusion:
         with self._lock:
             self.is_calibrating = True
             self._calib_gyro_samples.clear()
+            self._calib_gyro3_samples.clear()
             self._calib_acc_samples.clear()
             self._last_sTtag = None
             self._last_rx_mono = None
             self._accumulated_delta_yaw = 0.0
             self._sample_count = 0
+            self._raw_batch.clear()
             self._pitch = None
             self._roll = None
 
@@ -90,6 +97,8 @@ class LightFusion:
             mean_ay = sum(ay for ax, ay, az in self._calib_acc_samples) / n
             mean_az = sum(az for ax, ay, az in self._calib_acc_samples) / n
 
+            self.bias_x = sum(gx for gx, _, _ in self._calib_gyro3_samples) / len(self._calib_gyro3_samples) if self._calib_gyro3_samples else 0.0
+            self.bias_y = sum(gy for _, gy, _ in self._calib_gyro3_samples) / len(self._calib_gyro3_samples) if self._calib_gyro3_samples else 0.0
             self.bias_z = mean_gyro
             self.gravity_norm = mean_norm
 
@@ -101,6 +110,7 @@ class LightFusion:
             self._last_sTtag = None
             self._last_rx_mono = None
             self._sample_count = 0
+            self._raw_batch.clear()
             self._pitch = None
             self._roll = None
 
@@ -125,6 +135,7 @@ class LightFusion:
 
             if self.is_calibrating:
                 self._calib_gyro_samples.append(gyroZ)
+                self._calib_gyro3_samples.append((gyroX, gyroY, gyroZ))
                 self._calib_acc_samples.append((accX, accY, accZ))
                 return
 
@@ -167,6 +178,19 @@ class LightFusion:
                 self._pitch = alpha * (self._pitch + gyroY * dt_sec) + (1.0 - alpha) * acc_pitch
                 self._roll = alpha * (self._roll + gyroX * dt_sec) + (1.0 - alpha) * acc_roll
 
+            # 4. Surová dávka pravotočivých vzorků v CoR B (pro 10Hz deskewing v LIDAR-PROC)
+            if len(self._raw_batch) >= self._raw_batch_cap:
+                del self._raw_batch[:-self._raw_batch_cap + 1]
+            self._raw_batch.append([
+                round(rx_mono, 6),
+                round(gyroX, 4),
+                round(gyroY, 4),
+                round(gyroZ, 4),
+                round(accX, 3),
+                round(accY, 3),
+                round(accZ, 3),
+            ])
+
     def pop_20hz_increment(self) -> Tuple[float, float, float, int, float, float, float, float, float]:
         """
         Atomicky vrátí:
@@ -187,12 +211,45 @@ class LightFusion:
             # Nulování pro další 20Hz periodu
             self._accumulated_delta_yaw = 0.0
             self._sample_count = 0
+            self._raw_batch.clear()
 
             return ts, delta_yaw, wz, samples, pitch, roll, ax, ay, az
+
+    def pop_20hz_with_batch(
+        self
+    ) -> Tuple[
+        float, float, float, int, float, float, float, float, float,
+        List[List[float]], Tuple[float, float, float], Tuple[float, float]
+    ]:
+        """
+        Atomicky vrátí souhrnná 20Hz data i surovou dávku 111.4Hz vzorků:
+        (..., batch, (bias_x, bias_y, bias_z), (pitch_bias, roll_bias)).
+        """
+        with self._lock:
+            ts = self._latest_ts if self._latest_ts > 0.0 else time.monotonic()
+            delta_yaw = self._accumulated_delta_yaw
+            wz = self._latest_wz
+            samples = self._sample_count
+            pitch = self._pitch if self._pitch is not None else 0.0
+            roll = self._roll if self._roll is not None else 0.0
+            ax = self._latest_ax
+            ay = self._latest_ay
+            az = self._latest_az
+            batch = list(self._raw_batch)
+            bias_xyz = (self.bias_x, self.bias_y, self.bias_z)
+            mount_deg = (self.pitch_bias, self.roll_bias)
+
+            self._accumulated_delta_yaw = 0.0
+            self._sample_count = 0
+            self._raw_batch.clear()
+
+            return ts, delta_yaw, wz, samples, pitch, roll, ax, ay, az, batch, bias_xyz, mount_deg
 
     def get_stats(self) -> dict:
         with self._lock:
             return {
+                "bias_x": self.bias_x,
+                "bias_y": self.bias_y,
                 "bias_z": self.bias_z,
                 "pitch_bias": self.pitch_bias,
                 "roll_bias": self.roll_bias,

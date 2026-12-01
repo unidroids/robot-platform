@@ -175,7 +175,9 @@ class GnssImuService:
             if next_publish_time < time.monotonic():
                 next_publish_time = time.monotonic() + PUBLISH_INTERVAL_SEC
 
-            ts, delta_yaw, wz, samples, pitch, roll, ax, ay, az = self.light_fusion.pop_20hz_increment()
+            ts, delta_yaw, wz, samples, pitch, roll, ax, ay, az, batch, bias_xyz, mount_deg = (
+                self.light_fusion.pop_20hz_with_batch()
+            )
 
             data = {
                 "ts": round(ts, 4),
@@ -185,7 +187,11 @@ class GnssImuService:
                 "roll": round(roll, 2),
                 "ax": round(ax, 3),
                 "ay": round(ay, 3),
-                "az": round(az, 3)
+                "az": round(az, 3),
+                "bias_deg_s": [round(bias_xyz[0], 4), round(bias_xyz[1], 4), round(bias_xyz[2], 4)],
+                "pitch_bias": round(mount_deg[0], 2),
+                "roll_bias": round(mount_deg[1], 2),
+                "batch": batch,
             }
             json_str = json.dumps(data)
             self.last_published_json = json_str

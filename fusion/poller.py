@@ -35,13 +35,15 @@ class FusionPoller:
         endpoint_dual: str = "ipc:///tmp/robot-gnss-dual",
         endpoint_imu: str = "ipc:///tmp/robot-gnss-imu",
         endpoint_drive: str = "ipc:///tmp/robot-drive",
-        sync_timeout_s: float = 0.025
+        sync_timeout_s: float = 0.025,
+        endpoint_lidar_proc: Optional[str] = "ipc:///tmp/robot-lidar-proc"
     ):
         self.core = core
         self.endpoint_gps = endpoint_gps
         self.endpoint_dual = endpoint_dual
         self.endpoint_imu = endpoint_imu
         self.endpoint_drive = endpoint_drive
+        self.endpoint_lidar_proc = endpoint_lidar_proc
 
         # Synchronizátor GNSS epoch pro shlukování BESTNAV a BESTNAVH
         self.epoch_sync = EpochSynchronizer(
@@ -56,6 +58,7 @@ class FusionPoller:
         self._sub_dual: Optional[zmq.Socket] = None
         self._sub_imu: Optional[zmq.Socket] = None
         self._sub_drive: Optional[zmq.Socket] = None
+        self._sub_lidar_proc: Optional[zmq.Socket] = None
 
         self._thread: Optional[threading.Thread] = None
 
@@ -97,6 +100,15 @@ class FusionPoller:
         except zmq.error.ZMQError as e:
             print(f"[FusionPoller] Warning: connect to {self.endpoint_drive} failed: {e}")
 
+        # 5. lidar-proc (9224 LIDAR-ODO)
+        if self.endpoint_lidar_proc:
+            self._sub_lidar_proc = self._zmq_context.socket(zmq.SUB)
+            try:
+                self._sub_lidar_proc.connect(self.endpoint_lidar_proc)
+                self._sub_lidar_proc.setsockopt_string(zmq.SUBSCRIBE, "LIDAR_ODO")
+            except zmq.error.ZMQError as e:
+                print(f"[FusionPoller] Warning: connect to {self.endpoint_lidar_proc} failed: {e}")
+
         self.running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -105,7 +117,7 @@ class FusionPoller:
         self.running = False
         self.epoch_sync.flush()
 
-        for s in [self._sub_gps, self._sub_dual, self._sub_imu, self._sub_drive]:
+        for s in [self._sub_gps, self._sub_dual, self._sub_imu, self._sub_drive, self._sub_lidar_proc]:
             if s is not None:
                 try:
                     s.close(linger=0)
@@ -115,6 +127,7 @@ class FusionPoller:
         self._sub_dual = None
         self._sub_imu = None
         self._sub_drive = None
+        self._sub_lidar_proc = None
 
         if self._thread:
             self._thread.join(timeout=1.0)
@@ -130,6 +143,8 @@ class FusionPoller:
             poller.register(self._sub_imu, zmq.POLLIN)
         if self._sub_drive:
             poller.register(self._sub_drive, zmq.POLLIN)
+        if self._sub_lidar_proc:
+            poller.register(self._sub_lidar_proc, zmq.POLLIN)
 
         while self.running:
             poll_timeout = 100
@@ -160,6 +175,10 @@ class FusionPoller:
                 if self._sub_drive in socks and socks[self._sub_drive] == zmq.POLLIN:
                     parts = self._sub_drive.recv_multipart()
                     self._handle_drive_msg(parts)
+
+                if self._sub_lidar_proc and self._sub_lidar_proc in socks and socks[self._sub_lidar_proc] == zmq.POLLIN:
+                    parts = self._sub_lidar_proc.recv_multipart()
+                    self._handle_lidar_odo_msg(parts)
 
                 # Kontrola timeoutu rozpracované GNSS epochy
                 self.epoch_sync.check_timeout()
@@ -228,6 +247,30 @@ class FusionPoller:
                 self.core.update_odometry(left, right, left_steps=left_steps, right_steps=right_steps, ts=ts)
             except Exception as e:
                 print(f"[FusionPoller Drive Error] {e}")
+
+    def _handle_lidar_odo_msg(self, parts: list) -> None:
+        if len(parts) != 2:
+            return
+        topic = parts[0].decode('utf-8', errors='ignore')
+        payload = parts[1].decode('utf-8', errors='ignore')
+        if topic == "LIDAR_ODO":
+            try:
+                data = json.loads(payload)
+                self.core.update_lidar_odo(
+                    dx=float(data.get("dx", 0.0)),
+                    dy=float(data.get("dy", 0.0)),
+                    dz=float(data.get("dz", 0.0)),
+                    dyaw=float(data.get("dyaw", 0.0)),
+                    dt_s=float(data.get("dt_s", 0.114)),
+                    cov_diag=data.get("cov_diag"),
+                    degenerate_trans=bool(data.get("degenerate_trans", False)),
+                    degenerate_rot=bool(data.get("degenerate_rot", False)),
+                    wheel_lidar_mismatch=bool(data.get("wheel_lidar_mismatch", False)),
+                    slip_suspected=bool(data.get("slip_suspected", False)),
+                    used_f9r_imu=bool(data.get("used_f9r_imu", False)),
+                )
+            except Exception as e:
+                print(f"[FusionPoller LIDAR_ODO Error] {e}")
 
     def _process_gps_bestnav(self, payload: str) -> None:
         try:

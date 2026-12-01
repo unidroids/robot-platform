@@ -23,12 +23,16 @@ from core_modules.odometry import OdometryTracker
 from core_modules.constellation import AntennaState, ConstellationManager
 from core_modules.heading import HeadingData, HeadingManager
 from core_modules.position import PositionDeadReckoningTracker
+from core_modules.local_odom import LocalOdomTracker
+from core_modules.global_localizer import GlobalLocalizer
 
 __all__ = [
     "FusionCore",
     "HeadingData",
     "AntennaState",
-    "PositionDeadReckoningTracker"
+    "PositionDeadReckoningTracker",
+    "LocalOdomTracker",
+    "GlobalLocalizer",
 ]
 
 
@@ -50,6 +54,8 @@ class FusionCore:
         self.constellation = ConstellationManager()
         self.heading = HeadingManager()
         self.position_tracker = PositionDeadReckoningTracker()
+        self.local_odom = LocalOdomTracker()
+        self.global_localizer = GlobalLocalizer()
 
         # IMU / Náklon a akcelerace
         self._gyroZ: float = 0.0
@@ -278,6 +284,7 @@ class FusionCore:
                 "TRIANGLE_OK", "EXCLUDED_GPS", "EXCLUDED_MASTER", "EXCLUDED_SLAVE"
             )
         )
+        now_mono = time.monotonic()
         if self.constellation.have_position:
             self.position_tracker.update_gnss(
                 lat=self.constellation.center_lat,
@@ -285,8 +292,21 @@ class FusionCore:
                 hAcc=self.constellation.center_hAcc,
                 pos_type=self.constellation.gpsSol,
                 is_rtk=is_rtk,
-                ts_mono=time.monotonic()
+                ts_mono=now_mono
             )
+            if is_rtk:
+                self.global_localizer.update_rtk_anchor(
+                    lat=self.constellation.center_lat,
+                    lon=self.constellation.center_lon,
+                    heading_deg=self.heading.fused_heading.heading,
+                    heading_valid=self.heading.heading_initialized,
+                    hAcc_m=self.constellation.center_hAcc,
+                    is_rtk=True,
+                    odom_x=self.local_odom.x,
+                    odom_y=self.local_odom.y,
+                    odom_yaw_rad=self.local_odom.yaw_rad,
+                    ts_mono=now_mono
+                )
         self._evaluate_antenna_headings()
         self._update_ready_flag()
 
@@ -356,6 +376,7 @@ class FusionCore:
                 "TRIANGLE_OK", "EXCLUDED_GPS", "EXCLUDED_MASTER", "EXCLUDED_SLAVE"
             )
         )
+        now_mono = time.monotonic()
         if self.constellation.have_position:
             self.position_tracker.update_gnss(
                 lat=self.constellation.center_lat,
@@ -363,8 +384,21 @@ class FusionCore:
                 hAcc=self.constellation.center_hAcc,
                 pos_type=self.constellation.gpsSol,
                 is_rtk=is_rtk,
-                ts_mono=time.monotonic()
+                ts_mono=now_mono
             )
+            if is_rtk:
+                self.global_localizer.update_rtk_anchor(
+                    lat=self.constellation.center_lat,
+                    lon=self.constellation.center_lon,
+                    heading_deg=self.heading.fused_heading.heading,
+                    heading_valid=self.heading.heading_initialized,
+                    hAcc_m=self.constellation.center_hAcc,
+                    is_rtk=True,
+                    odom_x=self.local_odom.x,
+                    odom_y=self.local_odom.y,
+                    odom_yaw_rad=self.local_odom.yaw_rad,
+                    ts_mono=now_mono
+                )
         self._update_ready_flag()
 
     def _evaluate_antenna_headings(self) -> None:
@@ -409,14 +443,82 @@ class FusionCore:
         ts: float = 0.0
     ) -> None:
         """Odometrická rychlost a kroky kol z podvozku."""
+        now_mono = time.monotonic()
         self.odometry.update(speed_left, speed_right, left_steps, right_steps, ts)
-        self.position_tracker.update_odometry(
-            speed_mm_s=self.odometry.speed,
+        self.local_odom.update_odometry(
+            v_axle_m_s=self.odometry.speed / 1000.0,
             is_stationary=self.odometry.is_stationary,
-            heading_deg=self.heading.fused_heading.heading,
-            heading_valid=self.heading.heading_initialized,
-            ts_mono=time.monotonic()
+            ts_mono=now_mono
         )
+        if not self.local_odom.has_fresh_lidar(now_mono):
+            self.position_tracker.update_odometry(
+                speed_mm_s=self.odometry.speed,
+                is_stationary=self.odometry.is_stationary,
+                heading_deg=self.heading.fused_heading.heading,
+                heading_valid=self.heading.heading_initialized,
+                ts_mono=now_mono
+            )
+        self._update_ready_flag()
+
+    def update_lidar_odo(
+        self,
+        dx: float,
+        dy: float,
+        dz: float,
+        dyaw: float,
+        dt_s: float = 0.114,
+        cov_diag: Optional[List[float]] = None,
+        degenerate_trans: bool = False,
+        degenerate_rot: bool = False,
+        wheel_lidar_mismatch: bool = False,
+        slip_suspected: bool = False,
+        used_f9r_imu: bool = False,
+        ts_mono: float = 0.0
+    ) -> None:
+        """Inkrementální delta SE(3) ze služby 9224 LIDAR-PROC."""
+        now_mono = ts_mono if ts_mono > 0.0 else time.monotonic()
+        self._last_msg_mono_ts = now_mono
+        self.local_odom.update_lidar_odo(
+            dx=dx,
+            dy=dy,
+            dz=dz,
+            dyaw=dyaw,
+            dt_s=dt_s,
+            cov_diag=cov_diag,
+            degenerate_trans=degenerate_trans,
+            degenerate_rot=degenerate_rot,
+            wheel_lidar_mismatch=wheel_lidar_mismatch,
+            slip_suspected=slip_suspected,
+            used_f9r_imu=used_f9r_imu,
+            ts_mono=now_mono,
+        )
+
+        # Při výpadku GNSS RTK promítáme spojitý local_odom do legacy SOLUTION přes GlobalLocalizer.
+        gnss_stale = (
+            self.position_tracker.last_valid_gnss_ts is None
+            or (now_mono - self.position_tracker.last_valid_gnss_ts > 2.0)
+        )
+        gnss_lost = gnss_stale or (not self.position_tracker.gnss_is_rtk)
+        if self.position_tracker.have_position and gnss_lost and self.global_localizer.anchored:
+            if not self.position_tracker.dr_active:
+                self.position_tracker.dr_active = True
+                self.position_tracker.dr_start_ts = now_mono
+                self.position_tracker.dr_distance_m = 0.0
+                self.position_tracker.dr_duration_s = 0.0
+                self.position_tracker.fusion_phase = 1
+                self.position_tracker.leash_active = False
+            self.position_tracker.dr_duration_s = (
+                (now_mono - self.position_tracker.dr_start_ts) if self.position_tracker.dr_start_ts else 0.0
+            )
+            self.position_tracker.pos_type = "DEAD_RECKONING"
+            proj = self.global_localizer.project_to_wgs84(
+                self.local_odom.x, self.local_odom.y, self.local_odom.yaw_rad
+            )
+            if proj is not None:
+                self.position_tracker.lat, self.position_tracker.lon, _ = proj
+                step_dist = (dx * dx + dy * dy) ** 0.5
+                self.position_tracker.dr_distance_m += step_dist
+                self.position_tracker.hAcc += 0.015 * step_dist + 0.002 * max(0.0, dt_s)
         self._update_ready_flag()
 
     # ------------------ IMU a náklon ------------------
@@ -433,15 +535,18 @@ class FusionCore:
         az: float = 9.81
     ) -> None:
         """Zpracování 20Hz zpráv z gnss-imu (topic GYRO)."""
+        now_mono = time.monotonic()
         self._gyroZ = float(wz)
         self._pitch = float(pitch)
         self._roll = float(roll)
         self._ax = float(ax)
         self._ay = float(ay)
         self._az = float(az)
-        self._last_msg_mono_ts = time.monotonic()
+        self._last_msg_mono_ts = now_mono
 
-        self.heading.update_imu(delta_yaw, wz, self.odometry.is_stationary)
+        self.local_odom.update_imu(delta_yaw, wz, pitch, roll, ts_mono=now_mono)
+        stationary_for_zupt = self.odometry.is_stationary and (not self.local_odom.wheel_lidar_mismatch)
+        self.heading.update_imu(delta_yaw, wz, stationary_for_zupt)
         self._last_imu_ts = ts
         self._update_ready_flag()
 
@@ -497,6 +602,19 @@ class FusionCore:
             antenna_status=self.constellation.triangle_status
         )
 
+    def get_local_odom(self) -> Dict[str, Any]:
+        """Vrátí spojitý lokální stav Hodinky #1 (`odom` -> `base_link`)."""
+        return self.local_odom.get_state_dict(time.monotonic())
+
+    def get_map_correction(self) -> Dict[str, Any]:
+        """Vrátí opravnou transformaci Hodinky #2+#3 (`map` -> `odom` + ENU kotva)."""
+        return self.global_localizer.get_map_correction_dict(
+            odom_x=self.local_odom.x,
+            odom_y=self.local_odom.y,
+            odom_yaw_rad=self.local_odom.yaw_rad,
+            ts_mono=time.monotonic(),
+        )
+
     def get_diagnostics(self) -> Dict[str, Any]:
         """Komplexní diagnostická data pro rozšířený příkaz STATUS."""
         now = time.monotonic()
@@ -506,6 +624,10 @@ class FusionCore:
             "heading_hold": self.heading.get_heading_hold_diagnostics(),
             "odometry": self.odometry.get_diagnostics(),
             "position_dr": self.position_tracker.get_diagnostics(),
+            "local_odom": self.local_odom.get_state_dict(now),
+            "map_correction": self.global_localizer.get_map_correction_dict(
+                self.local_odom.x, self.local_odom.y, self.local_odom.yaw_rad, now
+            ),
             "heading_consensus": self.heading.get_consensus_diagnostics(
                 self.constellation.ant_gps,
                 self.constellation.ant_master,

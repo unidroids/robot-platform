@@ -51,6 +51,9 @@ class FusionPublisher:
     def _loop(self):
         last_debug_time = time.time()
         while self.running:
+            if self.core and self.core.local_odom.ready:
+                self._publish_local_and_map()
+
             if self.core and self.core.ready:
                 res = self.core.get_solution()
                 self._publish(res)
@@ -63,6 +66,17 @@ class FusionPublisher:
                 last_debug_time = now
                 
             time.sleep(0.1)
+
+    def _publish_local_and_map(self) -> None:
+        if self._zmq_pub is None or not self.core:
+            return
+        try:
+            local_odom = self.core.get_local_odom()
+            map_corr = self.core.get_map_correction()
+            self._zmq_pub.send_multipart([b"LOCAL_ODOM", json.dumps(local_odom).encode('utf-8')])
+            self._zmq_pub.send_multipart([b"MAP_CORRECTION", json.dumps(map_corr).encode('utf-8')])
+        except Exception as e:
+            print(f"[FUSION ZMQ PUB] Local/Map Error: {e}")
 
     def _publish(self, res: NavFusionData) -> None:
         with self._latest_lock:

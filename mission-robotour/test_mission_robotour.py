@@ -167,7 +167,7 @@ class TestMissionServiceWorkflow(unittest.IsolatedAsyncioTestCase):
             "FUSION": 29009,
             "MAPS": 29040,
             "LIDAR": 29002,
-            "LIDAR-COLLISIONS": 29222,
+            "LIDAR-PROC": 29224,
             "OOW-BRIDGE": 29030,
             "PILOT-ROBOTOUR": 29104
         }
@@ -280,6 +280,7 @@ class TestMissionServiceWorkflow(unittest.IsolatedAsyncioTestCase):
         lidar_cmds = self.mocks["LIDAR"].received_cmds
         self.assertIn("ON", drive_cmds)
         self.assertIn("START", lidar_cmds)
+        self.assertIn("START", self.mocks["LIDAR-PROC"].received_cmds)
         self.assertTrue(any(c.startswith("START") for c in pilot_cmds))
 
         # 6. Změníme odpověď pilota na FINISHED
@@ -296,7 +297,8 @@ class TestMissionServiceWorkflow(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.service.current_step, 20)
 
-        # Ověříme, že ihned po FINISHED (krok 20) byl zastaven LIDAR a PILOT, ale motory ještě čekají na acknowledge
+        # Ověříme, že ihned po FINISHED (krok 20) byl zastaven LIDAR-PROC, LIDAR a PILOT, ale motory ještě čekají na acknowledge
+        self.assertIn("STOP", self.mocks["LIDAR-PROC"].received_cmds)
         self.assertIn("STOP", self.mocks["LIDAR"].received_cmds)
         self.assertIn("STOP", self.mocks["PILOT-ROBOTOUR"].received_cmds)
         self.assertNotIn("OFF", self.mocks["DRIVE"].received_cmds)
@@ -427,6 +429,7 @@ class TestMissionServiceWorkflow(unittest.IsolatedAsyncioTestCase):
         # A všechny pohybové služby musí obdržet STOP / OFF
         self.assertIn("OFF", self.mocks["DRIVE"].received_cmds)
         self.assertIn("STOP", self.mocks["PILOT-ROBOTOUR"].received_cmds)
+        self.assertIn("STOP", self.mocks["LIDAR-PROC"].received_cmds)
         self.assertIn("STOP", self.mocks["LIDAR"].received_cmds)
         self.assertIn("STOP", self.mocks["MAPS"].received_cmds)
 

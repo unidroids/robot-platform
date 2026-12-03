@@ -769,12 +769,13 @@ class MissionRobotourService:
                     return
 
         # -------------------------------------------------------------
-        # Krok 18: Spuštění jízdy (LIDAR, DRIVE, PILOT)
+        # Krok 18: Spuštění jízdy (LIDAR, LIDAR-PROC, DRIVE, PILOT)
         # -------------------------------------------------------------
-        self._set_state(18, "STEP_18_START_DRIVING", "Spuštění LiDARu, DRIVE ON a PILOT-ROBOTOUR")
+        self._set_state(18, "STEP_18_START_DRIVING", "Spuštění LiDARu, LIDAR-PROC, DRIVE ON a PILOT-ROBOTOUR")
 
-        # 1. Spuštění LiDARu
+        # 1. Spuštění LiDARu a LIDAR-PROC
         self._send_cmd("LIDAR", "START", timeout=2.0)
+        self._send_cmd("LIDAR-PROC", "START", timeout=2.0)
 
         # 2. Zapnutí motorů DRIVE ON
         self._send_cmd("DRIVE", "ON", timeout=2.0)
@@ -941,10 +942,11 @@ class MissionRobotourService:
     def _stop_active_run_services(self):
         """
         Zastaví služby aktivního běhu trasy ihned při ukončení jízdy (STOPPED / FINISHED):
-        LIDAR STOP, PILOT-ROBOTOUR STOP, MAPS STOP.
+        LIDAR-PROC STOP, LIDAR STOP, PILOT-ROBOTOUR STOP, MAPS STOP.
         Motory (DRIVE OFF) se vypínají až následně po potvrzení obsluhou (acknowledge).
         """
-        print("[MissionService] Jízda ukončena (STOPPED/FINISHED) - okamžitě zastavuji LIDAR, PILOT a MAPS...")
+        print("[MissionService] Jízda ukončena (STOPPED/FINISHED) - okamžitě zastavuji LIDAR-PROC, LIDAR, PILOT a MAPS...")
+        self._send_cmd("LIDAR-PROC", "STOP", timeout=1.5)
         self._send_cmd("LIDAR", "STOP", timeout=1.5)
         self._send_cmd("PILOT-ROBOTOUR", "STOP", timeout=1.5)
         self._send_cmd("MAPS", "STOP", timeout=1.5)
@@ -952,13 +954,14 @@ class MissionRobotourService:
     def _stop_driving_services(self):
         """
         Zastaví pouze služby specifické pro jízdu (konec mise, acknowledge, cancel):
-        DRIVE OFF, PILOT-ROBOTOUR STOP, MAPS STOP, LIDAR STOP.
+        DRIVE OFF, PILOT-ROBOTOUR STOP, MAPS STOP, LIDAR-PROC STOP, LIDAR STOP.
         Polohové služby (GNSS, RTK, FUSION, LOGGER, DRIVE proces) zůstávají běžet.
         """
         print("[MissionService] Zastavuji jízdní služby (konec etapy)...")
         self._send_cmd("PILOT-ROBOTOUR", "STOP", timeout=1.5)
         self._send_cmd("DRIVE", "OFF", timeout=1.5)
         self._send_cmd("MAPS", "STOP", timeout=1.5)
+        self._send_cmd("LIDAR-PROC", "STOP", timeout=1.5)
         self._send_cmd("LIDAR", "STOP", timeout=1.5)
         self.logger.close()
 
@@ -972,6 +975,7 @@ class MissionRobotourService:
         all_stoppable = [
             "PILOT-ROBOTOUR",
             "MAPS",
+            "LIDAR-PROC",
             "LIDAR",
             "LOGGER",
             "FUSION",

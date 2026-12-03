@@ -35,6 +35,7 @@ Služba naslouchá na TCP portu `9031` (výchozí bind `127.0.0.1:9031`).
 | **`FUSION`** | 9009 | Fúze polohy a orientace (příkaz DATA) | `PONG FUSION` |
 | **`MAPS`** | 9040 | Vyhledávání tras v grafu cest (FIND_ROUTE) | `PONG MAPS` |
 | **`LIDAR`** | 9002 | Antikolizní laserový scanner | `PONG LIDAR` |
+| **`LIDAR-PROC`** | 9224 | Zpracování LiDARu (deskew, LIDAR-ODO, povrch) | `PONG LIDAR_PROC` |
 | **`OOW-BRIDGE`**| 9030 | Bezpečnostní dohled OOW | `PONG OOW` |
 | **`PILOT-ROBOTOUR`**| 9104 | Autonomní trasový pilot robota | `PONG PILOT_ROBOTOUR` |
 

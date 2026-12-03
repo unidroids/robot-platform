@@ -51,9 +51,9 @@ MICROSERVICES_CONFIG: Dict[str, Dict[str, Any]] = {
         "port": 9002,
         "expected_pong": ["PONG LIDAR"]
     },
-    "LIDAR-COLLISIONS": {
-        "port": 9222,
-        "expected_pong": ["PONG LIDAR-COLLISIONS", "PONG LIDAR_COLLISIONS", "PONG LIDAR-KOLIZE", "PONG LIDAR_KOLIZE"]
+    "LIDAR-PROC": {
+        "port": 9224,
+        "expected_pong": ["PONG LIDAR_PROC", "PONG LIDAR-PROC"]
     },
     "OOW-BRIDGE": {
         "port": 9030,

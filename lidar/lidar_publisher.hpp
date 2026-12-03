@@ -39,18 +39,25 @@ private:
         try {
             zmq::context_t context(1);
             // Zpětná kompatibilita pro starší verze cppzmq
-            #ifdef ZMQ_CPP11
+#ifdef ZMQ_CPP11
             zmq::socket_t publisher(context, zmq::socket_type::pub);
-            #else
+            zmq::socket_t raw_publisher(context, zmq::socket_type::pub);
+#else
             zmq::socket_t publisher(context, ZMQ_PUB);
-            #endif
-            
+            zmq::socket_t raw_publisher(context, ZMQ_PUB);
+#endif
+
             std::string ipc_path = "ipc:///tmp/robot-lidar";
             publisher.bind(ipc_path);
             chmod("/tmp/robot-lidar", 0777); // aby mohl cist kdokoli
-            
+
+            std::string raw_ipc_path = "ipc:///tmp/robot-lidar-raw";
+            raw_publisher.bind(raw_ipc_path);
+            chmod("/tmp/robot-lidar-raw", 0777);
+
             std::cout << "📡 [LidarPublisher] ZMQ PUB běží na " << ipc_path
-                      << " (DISTANCE 20 Hz + LIDAR_RAW_PTR)" << std::endl;
+                      << " (DISTANCE 20 Hz) a " << raw_ipc_path
+                      << " (LIDAR_RAW_PTR)" << std::endl;
 
             uint64_t last_raw_seq = 0;
             int tick = 0;
@@ -68,8 +75,8 @@ private:
                     std::memcpy(t_msg.data(), ptr_topic.c_str(), ptr_topic.size());
                     zmq::message_t p_msg(ptr_payload.size());
                     std::memcpy(p_msg.data(), ptr_payload.c_str(), ptr_payload.size());
-                    publisher.send(t_msg, zmq::send_flags::sndmore);
-                    publisher.send(p_msg, zmq::send_flags::none);
+                    raw_publisher.send(t_msg, zmq::send_flags::sndmore);
+                    raw_publisher.send(p_msg, zmq::send_flags::none);
                 }
 
                 // Deterministická bezpečnostní DISTANCE stále na 20 Hz (každý 10. 5ms tick)

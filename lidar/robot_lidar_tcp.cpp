@@ -181,7 +181,9 @@ void handle_client(int sock) {
 // main()
 // ------------------------------------------------------
 int main() {
-    signal(SIGINT, [](int){ shutting_down.store(true); stop_listener(); });
+    auto sig_handler = [](int){ shutting_down.store(true); stop_listener(); };
+    signal(SIGINT, sig_handler);
+    signal(SIGTERM, sig_handler);
 
     int listen_sock = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_sock < 0) { std::perror("socket"); return 1; }
@@ -205,6 +207,7 @@ int main() {
     }
 
     close_all_clients();
+    lidar.stop();
     lidar_pub.stop();
     std::cout << "🛑 robot-lidar server ukončen." << std::endl;
     return 0;

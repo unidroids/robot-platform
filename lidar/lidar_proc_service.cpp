@@ -1,7 +1,7 @@
 // lidar_proc_service.cpp — Samostatná služba Pásma 2: LIDAR-PROC (port 9224)
 // ---------------------------------------------------------------------------
 // • Čte surové LiDAR řezy a L2 IMU přes POSIX SHM (/robot_lidar_raw)
-// • Odebírá ZMQ ODM (9003 DRIVE), 20Hz dávku GYRO (9016 GNSS-IMU) a LIDAR_RAW_PTR (9002)
+// • Odebírá ZMQ ODM (9003 DRIVE), 20Hz dávku GYRO (9016 GNSS-IMU) a LIDAR_RAW_PTR (9002 na ipc:///tmp/robot-lidar-raw)
 // • Striktně NIKDY neodebírá ipc:///tmp/robot-fusion (zaručeně acyklický DAG!)
 // • Provádí motion deskewing v CoR B, SurfacePatch (12x12 m @ 10 cm) a LIDAR-ODO
 // • Zapisuje narovnané skeny + t_offset_ns + intensity + SurfacePatch do /robot_lidar_deskewed
@@ -191,7 +191,7 @@ private:
             sub_imu.connect("ipc:///tmp/robot-gnss-imu");
             sub_imu.set(zmq::sockopt::subscribe, "GYRO");
 
-            sub_raw.connect("ipc:///tmp/robot-lidar");
+            sub_raw.connect("ipc:///tmp/robot-lidar-raw");
             sub_raw.set(zmq::sockopt::subscribe, "LIDAR_RAW_PTR");
 
             zmq::pollitem_t items[] = {
@@ -202,6 +202,10 @@ private:
 
             auto slot_buf = std::make_unique<lidar_core::RawLidarSlot>();
             uint64_t next_raw_seq = raw_shm_.isOpen() ? (raw_shm_.latestSeq() + 1u) : 1u;
+            if (raw_shm_.isOpen()) {
+                std::cout << "[LIDAR-PROC] Attached to /robot_lidar_raw (seq="
+                          << raw_shm_.latestSeq() << ")" << std::endl;
+            }
 
             while (running_.load() && !g_shutting_down.load()) {
                 if (reset_requested_.exchange(false)) {
@@ -210,7 +214,10 @@ private:
 
                 if (!raw_shm_.isOpen()) {
                     if (raw_shm_.openPosix(lidar_core::kRawLidarShmName, false, lidar_core::kRawShmMagic)) {
-                        next_raw_seq = raw_shm_.latestSeq() + 1u;
+                        const uint64_t init_seq = raw_shm_.latestSeq();
+                        next_raw_seq = init_seq + 1u;
+                        std::cout << "[LIDAR-PROC] Attached to /robot_lidar_raw (seq="
+                                  << init_seq << ")" << std::endl;
                     }
                 }
 
@@ -233,6 +240,10 @@ private:
                 const uint64_t latest = raw_shm_.latestSeq();
                 if (latest == 0) continue;
 
+                if (next_raw_seq > latest + 1u) {
+                    // Producer SHM was recreated or reset.
+                    next_raw_seq = latest;
+                }
                 if (latest >= lidar_core::RawLidarRingShm::kCapacity &&
                     next_raw_seq <= latest - lidar_core::RawLidarRingShm::kCapacity + 4u) {
                     next_raw_seq = latest - lidar_core::RawLidarRingShm::kCapacity + 16u;
@@ -351,10 +362,12 @@ int main(int argc, char** argv) {
         else if (a == "--autostart") autostart = true;
     }
 
-    std::signal(SIGINT, [](int) {
+    auto sig_handler = [](int) {
         g_shutting_down.store(true);
         stopListener();
-    });
+    };
+    std::signal(SIGINT, sig_handler);
+    std::signal(SIGTERM, sig_handler);
 
     LidarProcService svc(calib_path, lidar_offset_x_m);
     if (autostart) svc.start();

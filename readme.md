@@ -36,13 +36,13 @@ Repozitář vznikl původně pro soutěž Robotour 2025, ale nyní slouží jako
 | Služba           | Port | Popis                                         |
 | ---------------- | ---- | --------------------------------------------- |
 | **CAMERA-STEREO**| 9001 | Ovládání kamer a vyčítání stereo obrazu       |
-| **LIDAR**        | 9002 | Zpracování dat z L2 lidaru                    |
+| **LIDAR**        | 9002 | Surový ovladač L2 lidaru (`robot_lidar_tcp`), SHM `/robot_lidar_raw`, ZMQ `DISTANCE` |
 | **DRIVE**        | 9003 | Řízení podvozku (hoverboard) - Odometrie out |
 | **GNSS-GPS**     | 9004 | Zpracování polohy UM980 (GPS + 130mm L1/L2/L5 E6 anténa) |
 | **GAMEPAD**      | 9005 | Poskytuje informace z gamepadu                |
 | **GNSS-DUAL**    | 9006 | Zpracování polohy UM982 (GPS + Heading) |
 | **PERFECT**      | 9007 | PointPerfect NTRIP klient (SPARTAN data)     |
-| **FUSION**       | 9009 | Lokální fúze polohy a odometrie               |
+| **FUSION**       | 9009 | Fúze polohy (`LOCAL_ODOM`, `MAP_CORRECTION`, `SOLUTION` + `LIDAR_ODO`) |
 | **LOGGER**       | 9012 | Centrální sběr a ukládání zpráv (ZMQ) do logu |
 | **COMPASS**      | 9014 | Vyčítání 10-axis IMU (kompas), kalibrace, úhly a kvaterniony |
 | **GNSS-RTK**     | 9015 | PointPerfect NTRIP klinet (RTCM data)  |
@@ -67,9 +67,8 @@ Repozitář vznikl původně pro soutěž Robotour 2025, ale nyní slouží jako
 | **— Vidění —** | | *Vizuální percepční služby* |
 | **VISION-QRCODE** | 9201 | Vyhledání QR Codu v kamerovém vstupu        |
 | **VISION-LINE** | 9202 | Future - Vyhledání čáry z kamerovém vstupu      |
-| **— Profily —** | | *Lidarové profily (kolizní kurzy, traverzibilita, ...)* |
-| **LIDAR-COLLISIONS** | 9222 | Kolizní kurzy a minimální vzdálenosti překážek |
-| **LIDAR-TRAVERSABILITY** | 9223 | Lokální 2D potenciálová mapa sjízdnosti terénu (8×8 m) |
+| **— Zpracování LiDARu —** | | *Percepce, deskewing a odometrie nad SHM* |
+| **LIDAR-PROC** | 9224 | Motion deskewing, `LIDAR_ODO`, `SURFACE`, SHM `/robot_lidar_deskewed` |
 
 ## obsolete
 
@@ -80,6 +79,8 @@ Repozitář vznikl původně pro soutěž Robotour 2025, ale nyní slouží jako
 | **HEADING**      | *9010 | Výpočet orientace (externí kompas/IMU)        |
 | **VISION**       | *9011 | Zpracování obrazu z kamer a detekce čáry      |
 | **OOW**          | *9013 | Office of Watch (BLE server, watchdog, příkazy z mobilní aplikace) |
+| **LIDAR-COLLISIONS** | *9222 | Původní kolizní kurzy - (obsolete, nahrazeno `LIDAR-PROC` 9224) |
+| **LIDAR-TRAVERSABILITY** | *9223 | Původní lokální 2D mapa sjízdnosti terénu - (obsolete, nahrazeno `LIDAR-PROC` 9224) |
 
 
 ## 🏆 Soutěže a mise (Challenges)

@@ -1,24 +1,53 @@
-# Služba robot_lidar_tcp (LiDAR Unitree L2)
+# LiDAR služby (`9002 LIDAR` + `9224 LIDAR-PROC`, Unitree L2)
 
-Tento program integruje tři služby běžící v oddělených vláknech nad společným bez-zámkovým kruhovým bufferem bodů:
-- **Port 9002 (`LIDAR`)**: Nízkoúrovňový ovladač laseru, kalibrace s pevnou maskou podvozku (`x ∈ [-0.70, +0.23] m`, `y ∈ [-0.35, +0.35] m`), čtení UDP paketů, ZMQ PUB `DISTANCE` na `ipc:///tmp/robot-lidar`.
-- **Port 9222 (`LIDAR-COLLISIONS`)**: Vyhodnocování kolizních kurzů v podadresáři [`collisions/`](file:///e:/robotour/robot-platform/lidar/collisions/kolizni_kurzy.md) (72 sektorů po 5° CW, CBDR kolizní predikce, ZMQ PUB `COLLISIONS` na `ipc:///tmp/robot-lidar-collisions`).
-- **Port 9223 (`LIDAR-TRAVERSABILITY`)**: Lokální potenciálová mapa sjízdnosti terénu v podadresáři [`traversability/`](file:///e:/robotour/robot-platform/lidar/traversability/traversability.md) (`80 × 80` buněk po `10 cm`, stabilizovaná North-Up paměť `140 × 140`, ZMQ PUB `TRAVERSABILITY` na `ipc:///tmp/robot-lidar-traversability`).
+Zpracování dat z Unitree L2 LiDARu je rozděleno do dvou nezávislých procesů v Pásmu 1 a Pásmu 2 bez zpětné vazby z `9009 FUSION` (čistě acyklický DAG):
 
-## Build sekvence
+1. **Port `9002` (`LIDAR` — `robot_lidar_tcp`, Pásmo 1 — senzor):**
+   - Přímý příjem UDP paketů z Unitree L2 (`unitree_lidar_sdk2`), kalibrace (`CALIBRATE` -> `calibration.dat`), maska podvozku a zápis surového logu (`raw-*.dat`).
+   - Zápis surových paketů (Point + L2 IMU) do POSIX sdílené paměti `/dev/shm/robot_lidar_raw` (`RawLidarRingShm`).
+   - ZMQ PUB `ipc:///tmp/robot-lidar`: deterministická bezpečnostní vzdálenost `DISTANCE` (20 Hz) pro všechny piloty a logger.
+   - ZMQ PUB `ipc:///tmp/robot-lidar-raw`: notifikace `LIDAR_RAW_PTR` (až 200 Hz) pouze pro odběratele SHM.
+
+2. **Port `9224` (`LIDAR-PROC` — `lidar_proc_service`, Pásmo 2 — zpracování):**
+   - Čte surový kruhový buffer `/dev/shm/robot_lidar_raw` + notifikace `ipc:///tmp/robot-lidar-raw` (`LIDAR_RAW_PTR`).
+   - Odebírá `ODM` (`ipc:///tmp/robot-drive`) a 20 Hz dávku 111 Hz gyroskopu `GYRO` (`ipc:///tmp/robot-gnss-imu`). **Nikdy neodebírá `ipc:///tmp/robot-fusion`**.
+   - Provádí motion deskewing v CoR robota (`B`), Point-to-Plane ICP `LIDAR-ODO` s detekcí degenerace i prokluzu kol, a výpočet `SurfacePatch` (`12×12 m @ 10 cm`, hrana cesty / traverzibilita).
+   - Zapisuje narovnané skeny (včetně `t_offset_ns` a `intensity`) a `SurfacePatch` do `/dev/shm/robot_lidar_deskewed` (`DeskewedLidarRingShm`).
+   - ZMQ PUB `ipc:///tmp/robot-lidar-proc`: `LIDAR_ODO` (~10 Hz), `SURFACE` (~10 Hz), `LIDAR_DESKEW_PTR`.
+   - TCP příkazy (`127.0.0.1:9224`): `PING` (`PONG LIDAR_PROC`), `START`, `STOP`, `STATUS`, `RESET_ODOM`, `EXIT`, `SHUTDOWN`.
+
+> Pozn.: Původní profily `9222 LIDAR-COLLISIONS` a `9223 LIDAR-TRAVERSABILITY` jsou *obsolete* (archivovány v `lidar/collisions/` a `lidar/traversability/`).
+
+## Build a unit testy (Jetson Orin)
+
 ```bash
+cd /opt/projects/robotour/lidar
 mkdir -p build && cd build
 cmake ..
 make -j$(nproc)
-chmod +x ../bin/robot_lidar_tcp
-sudo systemctl restart robot-lidar
+chmod +x ../bin/robot_lidar_tcp ../bin/lidar_proc_service ../bin/lidar_replay ../bin/test_lidar_core
+/opt/projects/robotour/lidar/bin/test_lidar_core
 ```
 
-# set mode
-Bit	Function                                              - Value 0                     Value 1
-0	Switch between standard FOV and wide-angle FOV	      - Standard FOV (180°)         Wide-angle FOV (192°)
-1	Switch between 3D and 2D measurement mode	          - 3D measurement mode         2D measurement mode
-2	Enable or disable IMU                                 - Disable IMU                 Enable IMU            
-3	Switch between network port mode and serial port mode - Network port mode           Serial port mode
-4	Switch the default startup mode of the laser radar    - AutoStart when powered on   Keep it from rotating and wait for the startup command when powered on
-5-31	Reserved	Reserved	Reserved
+## Registrace systemd a diagnostika
+
+```bash
+cd /opt/projects/robotour/install
+chmod +x lidar_service_register.sh lidar_service_unregister.sh lidar_proc_register.sh lidar_proc_unregister.sh
+./lidar_service_register.sh
+./lidar_proc_register.sh
+
+# Živá kontrola obou služeb, /dev/shm i ZMQ toků:
+python3 /opt/projects/robotour/lidar/tools/test_lidar_services.py --start --listen 3 --stop
+```
+
+## `setMode` bitmaska (Unitree L2)
+
+| Bit | Funkce | Hodnota 0 | Hodnota 1 |
+| --- | ------ | --------- | --------- |
+| 0 | FOV | Standard FOV (180°) | Wide-angle FOV (192°) |
+| 1 | Rozměr skenu | 3D measurement mode | 2D measurement mode |
+| 2 | Interní IMU | Disable IMU | Enable IMU |
+| 3 | Rozhraní | Network port mode | Serial port mode |
+| 4 | Start po zapnutí | AutoStart when powered on | Wait for startup command |
+| 5–31 | Reserved | Reserved | Reserved |

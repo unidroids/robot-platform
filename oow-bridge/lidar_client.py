@@ -2,13 +2,12 @@ import asyncio
 import json
 
 class LidarClient:
-    def __init__(self, host="127.0.0.1", port=9002, collisions_port=9222, traversability_port=9223):
+    def __init__(self, host="127.0.0.1", port=9002, proc_port=9224):
         self.host = host
         self.port = port
         self.services = {
             "LIDAR": {"port": port, "pong": "PONG LIDAR"},
-            "LIDAR-COLLISIONS": {"port": collisions_port, "pong": "PONG LIDAR-COLLISIONS"},
-            "LIDAR-TRAVERSABILITY": {"port": traversability_port, "pong": "PONG LIDAR-TRAVERSABILITY"}
+            "LIDAR-PROC": {"port": proc_port, "pong": "PONG LIDAR_PROC"},
         }
 
     async def _send_to_service(self, port: int, cmd: str, timeout: float = 3.0) -> str:
@@ -42,14 +41,12 @@ class LidarClient:
         return await self._send_to_service(self.port, cmd, timeout=timeout)
 
     async def lidar_on(self, timeout: float = 3.0) -> str:
-        """Spustí postupně všechny lidar služby: LIDAR, LIDAR-COLLISIONS a LIDAR-TRAVERSABILITY."""
+        """Spustí postupně služby: LIDAR (9002) a LIDAR-PROC (9224)."""
         results = {}
         # 1. Spustit hardware a rotaci LIDARu
         results["LIDAR"] = await self._send_to_service(self.services["LIDAR"]["port"], "START", timeout=timeout)
-        # 2. Spustit vyhodnocování kolizí
-        results["LIDAR-COLLISIONS"] = await self._send_to_service(self.services["LIDAR-COLLISIONS"]["port"], "START", timeout=timeout)
-        # 3. Spustit vyhodnocování sjízdnosti terénu
-        results["LIDAR-TRAVERSABILITY"] = await self._send_to_service(self.services["LIDAR-TRAVERSABILITY"]["port"], "START", timeout=timeout)
+        # 2. Spustit zpracování LiDARu (deskewing, LIDAR-ODO, surface)
+        results["LIDAR-PROC"] = await self._send_to_service(self.services["LIDAR-PROC"]["port"], "START", timeout=timeout)
 
         # Stav pro aplikaci (ON pokud se LIDAR nastartoval)
         lidar_ok = "OK" in results["LIDAR"].upper() or "STARTED" in results["LIDAR"].upper()
@@ -58,34 +55,39 @@ class LidarClient:
         return json.dumps(results, ensure_ascii=False)
 
     async def lidar_off(self, timeout: float = 3.0) -> str:
-        """Zastaví postupně v opačném pořadí: LIDAR-COLLISIONS, LIDAR-TRAVERSABILITY, LIDAR."""
+        """Zastaví postupně v opačném pořadí: LIDAR-PROC (9224), pak LIDAR (9002)."""
         results = {}
-        # 1. Zastavit vyhodnocování kolizí
-        results["LIDAR-COLLISIONS"] = await self._send_to_service(self.services["LIDAR-COLLISIONS"]["port"], "STOP", timeout=timeout)
-        # 2. Zastavit vyhodnocování sjízdnosti terénu
-        results["LIDAR-TRAVERSABILITY"] = await self._send_to_service(self.services["LIDAR-TRAVERSABILITY"]["port"], "STOP", timeout=timeout)
-        # 3. Zastavit samotný LIDAR
+        # 1. Zastavit zpracování LiDARu
+        results["LIDAR-PROC"] = await self._send_to_service(self.services["LIDAR-PROC"]["port"], "STOP", timeout=timeout)
+        # 2. Zastavit samotný LIDAR
         results["LIDAR"] = await self._send_to_service(self.services["LIDAR"]["port"], "STOP", timeout=timeout)
 
         results["lidar_status"] = "OFF"
         return json.dumps(results, ensure_ascii=False)
 
     async def lidar_status(self, timeout: float = 3.0) -> str:
-        """Získá stav všech tří lidarových služeb."""
+        """Získá stav obou lidarových služeb (LIDAR a LIDAR-PROC)."""
         raw_lidar = await self._send_to_service(self.services["LIDAR"]["port"], "STATUS", timeout=timeout)
-        raw_col = await self._send_to_service(self.services["LIDAR-COLLISIONS"]["port"], "STATUS", timeout=timeout)
-        raw_trav = await self._send_to_service(self.services["LIDAR-TRAVERSABILITY"]["port"], "STATUS", timeout=timeout)
+        raw_proc = await self._send_to_service(self.services["LIDAR-PROC"]["port"], "STATUS", timeout=timeout)
 
         def _parse_or_raw(val: str):
+            text = val.strip()
+            if text.startswith("RUNNING "):
+                rest = text[len("RUNNING "):].strip()
+                try:
+                    parsed = json.loads(rest)
+                    if isinstance(parsed, dict):
+                        return {"state": "RUNNING", **parsed}
+                except Exception:
+                    pass
             try:
-                return json.loads(val)
+                return json.loads(text)
             except Exception:
                 return val
 
         results = {
             "LIDAR": raw_lidar,
-            "LIDAR-COLLISIONS": _parse_or_raw(raw_col),
-            "LIDAR-TRAVERSABILITY": _parse_or_raw(raw_trav),
+            "LIDAR-PROC": _parse_or_raw(raw_proc),
         }
         is_running = "RUNNING" in raw_lidar.upper()
         results["lidar_status"] = "ON" if is_running else "OFF"

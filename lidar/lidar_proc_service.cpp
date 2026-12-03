@@ -85,16 +85,16 @@ void publishZmq(zmq::socket_t& pub, const char* topic, const std::string& payloa
 
 bool recvMultipartStr(zmq::socket_t& sub, std::string& topic_out, std::string& payload_out) {
     zmq::message_t tmsg;
-    if (!sub.recv(&tmsg, ZMQ_DONTWAIT)) return false;
+    if (!sub.recv(tmsg, zmq::recv_flags::dontwait)) return false;
     topic_out.assign(static_cast<const char*>(tmsg.data()), tmsg.size());
     payload_out.clear();
     while (tmsg.more()) {
         zmq::message_t pmsg;
-        if (!sub.recv(&pmsg, 0)) break;
+        if (!sub.recv(pmsg, zmq::recv_flags::none)) break;
         if (payload_out.empty()) {
             payload_out.assign(static_cast<const char*>(pmsg.data()), pmsg.size());
         }
-        tmsg.move(&pmsg);
+        tmsg.move(pmsg);
     }
     return true;
 }
@@ -186,13 +186,13 @@ private:
             ::chmod("/tmp/robot-lidar-proc", 0777);
 
             sub_drive.connect("ipc:///tmp/robot-drive");
-            sub_drive.setsockopt(ZMQ_SUBSCRIBE, "ODM", 3);
+            sub_drive.set(zmq::sockopt::subscribe, "ODM");
 
             sub_imu.connect("ipc:///tmp/robot-gnss-imu");
-            sub_imu.setsockopt(ZMQ_SUBSCRIBE, "GYRO", 4);
+            sub_imu.set(zmq::sockopt::subscribe, "GYRO");
 
             sub_raw.connect("ipc:///tmp/robot-lidar");
-            sub_raw.setsockopt(ZMQ_SUBSCRIBE, "LIDAR_RAW_PTR", 13);
+            sub_raw.set(zmq::sockopt::subscribe, "LIDAR_RAW_PTR");
 
             zmq::pollitem_t items[] = {
                 {static_cast<void*>(sub_drive), 0, ZMQ_POLLIN, 0},
@@ -214,7 +214,7 @@ private:
                     }
                 }
 
-                zmq::poll(items, 3, 2);
+                zmq::poll(items, 3, std::chrono::milliseconds(2));
                 const double t_now = nowMonoS();
 
                 std::string topic, payload;

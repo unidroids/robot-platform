@@ -936,18 +936,17 @@ class MissionMaratonService:
                     return
 
         # -------------------------------------------------------------
-        # Krok 18: Spuštění jízdy (LIDAR + profily, CAMERA-STEREO, DRIVE, PILOT)
+        # Krok 18: Spuštění jízdy (LIDAR, LIDAR-PROC, CAMERA-STEREO, DRIVE, PILOT)
         # -------------------------------------------------------------
         self._set_state(
             18,
             "STEP_18_START_DRIVING",
-            "Spuštění LiDARu, LIDAR-COLLISIONS, CAMERA-STEREO, DRIVE ON a PILOT-MARATON"
+            "Spuštění LiDARu, LIDAR-PROC, CAMERA-STEREO, DRIVE ON a PILOT-MARATON"
         )
 
-        # 1. Spuštění LiDARu a jeho percepčního profilu (LIDAR-COLLISIONS)
-        # LIDAR-TRAVERSABILITY se nezapíná (pilot_maraton řídí výhradně z LIDAR-COLLISIONS)
+        # 1. Spuštění LiDARu a jeho navazujícího zpracování (LIDAR-PROC)
         self._send_cmd("LIDAR", "START", timeout=3.0)
-        self._send_cmd("LIDAR-COLLISIONS", "START", timeout=2.0)
+        self._send_cmd("LIDAR-PROC", "START", timeout=2.0)
 
         # 2. Spuštění stereo kamery čistě pro účely logování (neblokující při selhání START)
         ok_cam, resp_cam = self._send_cmd("CAMERA-STEREO", "START", timeout=3.0)
@@ -1139,12 +1138,12 @@ class MissionMaratonService:
     def _stop_active_run_services(self):
         """
         Zastaví služby aktivního běhu trasy ihned při ukončení jízdy (STOPPED / FINISHED):
-        PILOT-MARATON STOP, LIDAR-COLLISIONS STOP, LIDAR STOP, CAMERA-STEREO STOP, MAPS STOP.
+        PILOT-MARATON STOP, LIDAR-PROC STOP, LIDAR STOP, CAMERA-STEREO STOP, MAPS STOP.
         Motory (DRIVE OFF) se vypínají až následně po potvrzení obsluhou (acknowledge).
         """
-        print("[MissionMaraton] Jízda ukončena (STOPPED/FINISHED) - okamžitě zastavuji PILOT, LIDAR kolize, LIDAR, CAMERA-STEREO a MAPS...")
+        print("[MissionMaraton] Jízda ukončena (STOPPED/FINISHED) - okamžitě zastavuji PILOT, LIDAR-PROC, LIDAR, CAMERA-STEREO a MAPS...")
         self._send_cmd("PILOT-MARATON", "STOP", timeout=1.5)
-        self._send_cmd("LIDAR-COLLISIONS", "STOP", timeout=1.5)
+        self._send_cmd("LIDAR-PROC", "STOP", timeout=1.5)
         self._send_cmd("LIDAR", "STOP", timeout=1.5)
         self._send_cmd("CAMERA-STEREO", "STOP", timeout=3.0)
         self._send_cmd("MAPS", "STOP", timeout=1.5)
@@ -1152,14 +1151,14 @@ class MissionMaratonService:
     def _stop_driving_services(self):
         """
         Zastaví pouze služby specifické pro jízdu (konec mise, acknowledge, cancel):
-        DRIVE OFF, PILOT-MARATON STOP, MAPS STOP, LIDAR-COLLISIONS STOP, LIDAR STOP, CAMERA-STEREO STOP.
+        DRIVE OFF, PILOT-MARATON STOP, MAPS STOP, LIDAR-PROC STOP, LIDAR STOP, CAMERA-STEREO STOP.
         Polohové služby (GNSS, RTK, FUSION, LOGGER, DRIVE proces) zůstávají běžet.
         """
         print("[MissionMaraton] Zastavuji jízdní služby (konec etapy)...")
         self._send_cmd("PILOT-MARATON", "STOP", timeout=1.5)
         self._send_cmd("DRIVE", "OFF", timeout=1.5)
         self._send_cmd("MAPS", "STOP", timeout=1.5)
-        self._send_cmd("LIDAR-COLLISIONS", "STOP", timeout=1.5)
+        self._send_cmd("LIDAR-PROC", "STOP", timeout=1.5)
         self._send_cmd("LIDAR", "STOP", timeout=1.5)
         self._send_cmd("CAMERA-STEREO", "STOP", timeout=3.0)
         self.logger.close()
@@ -1174,8 +1173,7 @@ class MissionMaratonService:
         all_stoppable = [
             "PILOT-MARATON",
             "MAPS",
-            "LIDAR-COLLISIONS",
-            "LIDAR-TRAVERSABILITY",
+            "LIDAR-PROC",
             "LIDAR",
             "CAMERA-STEREO",
             "LOGGER",

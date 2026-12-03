@@ -106,6 +106,11 @@
             <button onclick="stopLidarStream()">⏹ Stop Stream</button>
             <button onclick="lidarCmd('stop')">Stop</button>
             <hr />
+            <button onclick="lidarProcCmd('status')">Proc Status (9224)</button>
+            <button onclick="lidarProcCmd('start')">Proc Start</button>
+            <button onclick="lidarProcCmd('stop')">Proc Stop</button>
+            <button onclick="lidarProcCmd('reset_odom')">Proc Reset Odom</button>
+            <hr />
             <button onclick="location.href='/'">⏮ Zpět na hlavní panel</button>
         </div>
     </div>
@@ -196,6 +201,17 @@
                 }
             } catch (e) {
                 logOutput("❌ " + e.message);
+            }
+        }
+
+        async function lidarProcCmd(cmd) {
+            try {
+                const r = await fetch(`/lidar_proc/${cmd}`);
+                if (!r.ok) throw new Error(await r.text());
+                const data = await r.json();
+                logOutput(`✅ LIDAR-PROC (${cmd}):\n` + JSON.stringify(data, null, 2));
+            } catch (e) {
+                logOutput("❌ LIDAR-PROC: " + e.message);
             }
         }
 

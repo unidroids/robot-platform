@@ -18,6 +18,12 @@ chmod 755 /data/logs/camera_stereo
 touch /data/logs/camera_stereo/cameras.log
 chmod 664 /data/logs/camera_stereo/cameras.log
 
+mkdir -p /data/logs/lidar-proc
+chown user:user /data/logs/lidar-proc
+chmod 755 /data/logs/lidar-proc
+touch /data/logs/lidar-proc/lidar_proc.log
+chmod 664 /data/logs/lidar-proc/lidar_proc.log
+
 mkdir -p /data/logs/logger
 chown user:user /data/logs/logger
 chmod 755 /data/logs/logger
@@ -111,6 +117,10 @@ chmod +x lidar_service_register.sh lidar_service_unregister.sh
 ./lidar_service_register.sh
 systemctl status robot-lidar
 
+chmod +x lidar_proc_register.sh lidar_proc_unregister.sh
+./lidar_proc_register.sh
+systemctl status robot-lidar-proc
+
 chmod +x gamepad_service_register.sh gamepad_service_unregister.sh 
 
 chmod +x vision_register.sh vision_unregister.sh
@@ -173,6 +183,7 @@ systemctl status robot-mission-maraton
 ./gps_unregister.sh
 ./rtk_unregister.sh
 ./camera_stereo_unregister.sh
+./lidar_proc_unregister.sh
 ./maps_unregister.sh
 ./mission_robotour_unregister.sh
 ./mission_maraton_unregister.sh
@@ -183,6 +194,7 @@ systemctl status zeroconf
 systemctl status robot-cameras
 systemctl status robot-camera-stereo
 systemctl status robot-lidar
+systemctl status robot-lidar-proc
 systemctl status robot-vision
 systemctl status robot-pilot-vision
 systemctl status robot-pilot-waypoints
@@ -208,6 +220,7 @@ sudo systemctl restart robot-gnss-gps
 sudo systemctl restart robot-gnss-rtk
 sudo systemctl restart robot-heading
 sudo systemctl restart robot-lidar
+sudo systemctl restart robot-lidar-proc
 sudo systemctl restart robot-logger
 sudo systemctl restart robot-maps
 sudo systemctl restart robot-mission-robotour
@@ -236,6 +249,8 @@ tail -f /data/logs/camera_stereo/cameras.log
 
 nano /data/logs/lidar/lidar.log
 tail -f /data/logs/lidar/lidar.log
+
+tail -f /data/logs/lidar-proc/lidar_proc.log
 
 nano /data/logs/vision/vision.log
 tail -f /data/logs/vision/vision.log

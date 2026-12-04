@@ -90,7 +90,8 @@ class LoggerService:
             "ipc:///tmp/robot-fusion",
             "ipc:///tmp/robot-gamepad",
             "ipc:///tmp/robot-terminal",
-            "ipc:///tmp/robot-qrscaner"
+            "ipc:///tmp/robot-qrscaner",
+            "ipc:///tmp/robot-pilot-explore"
         ]
         
         sockets = {}

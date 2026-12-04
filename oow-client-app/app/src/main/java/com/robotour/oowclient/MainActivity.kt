@@ -58,6 +58,8 @@ class MainActivity : AppCompatActivity(), BleManager.BleCallback {
     private lateinit var btnMissionRobotourStatus: Button
     private lateinit var switchMissionMaraton: SwitchCompat
     private lateinit var btnMissionMaratonStatus: Button
+    private lateinit var switchMissionExplore: SwitchCompat
+    private lateinit var btnMissionExploreStatus: Button
     private lateinit var btnTelemetry: Button
 
     private lateinit var bleManager: BleManager
@@ -109,6 +111,8 @@ class MainActivity : AppCompatActivity(), BleManager.BleCallback {
         btnMissionRobotourStatus = findViewById(R.id.btnMissionRobotourStatus)
         switchMissionMaraton = findViewById(R.id.switchMissionMaraton)
         btnMissionMaratonStatus = findViewById(R.id.btnMissionMaratonStatus)
+        switchMissionExplore = findViewById(R.id.switchMissionExplore)
+        btnMissionExploreStatus = findViewById(R.id.btnMissionExploreStatus)
         btnTelemetry = findViewById(R.id.btnTelemetry)
     }
 
@@ -205,6 +209,11 @@ class MainActivity : AppCompatActivity(), BleManager.BleCallback {
             bleManager.sendCommand(getClientId(), if (isChecked) "MISSION_MARATON_ON" else "MISSION_MARATON_OFF")
         }
         btnMissionMaratonStatus.setOnClickListener { bleManager.sendCommand(getClientId(), "MISSION_MARATON_STATUS") }
+
+        switchMissionExplore.setOnCheckedChangeListener { _, isChecked ->
+            bleManager.sendCommand(getClientId(), if (isChecked) "MISSION_EXPLORE_ON" else "MISSION_EXPLORE_OFF")
+        }
+        btnMissionExploreStatus.setOnClickListener { bleManager.sendCommand(getClientId(), "MISSION_EXPLORE_STATUS") }
 
         btnTelemetry.setOnClickListener {
             tvTelemetry.setText(R.string.telemetry_loading)
@@ -327,6 +336,7 @@ class MainActivity : AppCompatActivity(), BleManager.BleCallback {
             updateSwitchQuietly(switchPilotManual, telemetry.pilotManualOn, "PILOT_MANUAL_START", "PILOT_MANUAL_STOP")
             updateSwitchQuietly(switchMissionRobotour, telemetry.missionRobotourOn, "MISSION_ROBOTOUR_ON", "MISSION_ROBOTOUR_OFF")
             updateSwitchQuietly(switchMissionMaraton, telemetry.missionMaratonOn, "MISSION_MARATON_ON", "MISSION_MARATON_OFF")
+            updateSwitchQuietly(switchMissionExplore, telemetry.missionExploreOn, "MISSION_EXPLORE_ON", "MISSION_EXPLORE_OFF")
         }
     }
 

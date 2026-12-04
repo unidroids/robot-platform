@@ -13,7 +13,8 @@ data class TelemetryData(
     val fusionOn: Boolean? = null,
     val pilotManualOn: Boolean? = null,
     val missionRobotourOn: Boolean? = null,
-    val missionMaratonOn: Boolean? = null
+    val missionMaratonOn: Boolean? = null,
+    val missionExploreOn: Boolean? = null
 ) {
     companion object {
         fun fromJson(raw: String): TelemetryData {
@@ -27,6 +28,7 @@ data class TelemetryData(
             var pilotManual: Boolean? = null
             var missionRobotour: Boolean? = null
             var missionMaraton: Boolean? = null
+            var missionExplore: Boolean? = null
 
             try {
                 val json = JSONObject(raw)
@@ -67,6 +69,11 @@ data class TelemetryData(
                 } else if (json.optString("service").equals("MISSION-MARATON", ignoreCase = true) && json.has("running")) {
                     missionMaraton = json.optBoolean("running")
                 }
+                if (json.has("mission_explore_status")) {
+                    missionExplore = json.optString("mission_explore_status").equals("ON", ignoreCase = true) || json.optString("mission_explore_status").equals("RUNNING", ignoreCase = true)
+                } else if (json.optString("service").equals("MISSION-EXPLORE", ignoreCase = true) && json.has("running")) {
+                    missionExplore = json.optBoolean("running")
+                }
             } catch (_: Exception) {
                 // Return data with raw string if parsing fails
             }
@@ -82,7 +89,8 @@ data class TelemetryData(
                 fusionOn = fusion,
                 pilotManualOn = pilotManual,
                 missionRobotourOn = missionRobotour,
-                missionMaratonOn = missionMaraton
+                missionMaratonOn = missionMaraton,
+                missionExploreOn = missionExplore
             )
         }
     }

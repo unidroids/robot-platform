@@ -1,0 +1,442 @@
+# pilot_explore/frontier_planner.py
+"""
+Plánovač frontierů a navigačních cest pro `pilot_explore`:
+- Detekce hranic mezi potvrzenou `FREE`/`ROUGH` zemí a `UNKNOWN` buňkami uvnitř `radius_m`.
+- Shlukování frontierů a dělení dlouhých oblouků na dílčí segmenty.
+- Generování pozorovacích bodů (Viewpoints) v bezpečném `C_SPACE_FREE` s Bresenham viditelností.
+- Wavefront Dijkstra (jeden průchod pro všechny dosažitelné viewpointy i návrat domů).
+"""
+from __future__ import annotations
+
+import heapq
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy.ndimage import binary_dilation, label
+
+try:
+    from .grid_map import PlanningGrid, STATE_FREE, STATE_ROUGH, STATE_UNKNOWN
+    from .pose_tracker import wrap_pi
+except (ImportError, ValueError):
+    from grid_map import PlanningGrid, STATE_FREE, STATE_ROUGH, STATE_UNKNOWN
+    from pose_tracker import wrap_pi
+
+
+@dataclass
+class FrontierTarget:
+    cluster_id: int
+    viewpoint_x: float
+    viewpoint_y: float
+    viewpoint_yaw_rad: float
+    frontier_x: float
+    frontier_y: float
+    gain_cells: int
+    path_dist_m: float
+    path_xy: List[Tuple[float, float]]
+    is_boundary: bool
+    score: float
+
+
+def _bresenham_cells(x0: int, y0: int, x1: int, y1: int) -> List[Tuple[int, int]]:
+    cells = []
+    dx = abs(x1 - x0)
+    dy = abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    err = dx - dy
+    cx, cy = x0, y0
+    while True:
+        cells.append((cx, cy))
+        if cx == x1 and cy == y1:
+            break
+        e2 = 2 * err
+        if e2 > -dy:
+            err -= dy
+            cx += sx
+        if e2 < dx:
+            err += dx
+            cy += sy
+    return cells
+
+
+class FrontierExplorer:
+    def __init__(
+        self,
+        radius_m: float = 50.0,
+        viewpoint_clearance_m: float = 0.44,
+        blacklist_ttl_s: float = 120.0,
+    ) -> None:
+        self.radius_m = float(radius_m)
+        self.viewpoint_clearance_m = float(viewpoint_clearance_m)
+        self.blacklist_ttl_s = float(blacklist_ttl_s)
+        # Seznam dočasně zablokovaných oblastí (x_m, y_m, radius_m, expire_ts)
+        self._blacklist: List[Tuple[float, float, float, float]] = []
+
+    def reset(self) -> None:
+        self._blacklist.clear()
+
+    def blacklist_region(self, x_m: float, y_m: float, radius_m: float = 1.2, now: float = 0.0) -> None:
+        self._blacklist.append((float(x_m), float(y_m), float(radius_m), float(now + self.blacklist_ttl_s)))
+
+    def _prune_blacklist(self, now: float) -> None:
+        self._blacklist = [b for b in self._blacklist if b[3] > now]
+
+    def _is_blacklisted(self, x_m: float, y_m: float) -> bool:
+        for bx, by, br, _ in self._blacklist:
+            if math.hypot(x_m - bx, y_m - by) <= br:
+                return True
+        return False
+
+    def detect_frontier_clusters(
+        self, plan_grid: PlanningGrid, now: float = 0.0
+    ) -> List[Tuple[np.ndarray, np.ndarray]]:
+        """
+        Vrátí seznam shluků `(xs_idx, ys_idx)` na 20cm mřížce.
+        """
+        self._prune_blacklist(now)
+        st = plan_grid.state_20
+        known_trav = (st == STATE_FREE) | (st == STATE_ROUGH)
+        unknown_in_limit = (st == STATE_UNKNOWN) & plan_grid.within_limit
+
+        # 4-okolí UNKNOWN rozšíříme dilatací
+        kernel4 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
+        near_unknown = binary_dilation(unknown_in_limit, structure=kernel4)
+        coords2 = plan_grid.origin_x + (np.arange(plan_grid.size, dtype=np.float32) + 0.5) * plan_grid.res_m
+        xx2, yy2 = np.meshgrid(coords2, coords2, indexing="ij")
+        r2 = np.hypot(xx2, yy2)
+
+        frontier_mask = known_trav & near_unknown & (r2 <= self.radius_m - 0.30)
+
+        # Odfiltrujeme aktivní blacklist
+        if self._blacklist and np.any(frontier_mask):
+            fx, fy = np.where(frontier_mask)
+            for idx in range(len(fx)):
+                wx, wy = plan_grid.idx_to_world(int(fx[idx]), int(fy[idx]))
+                if self._is_blacklisted(wx, wy):
+                    frontier_mask[fx[idx], fy[idx]] = False
+
+        if not np.any(frontier_mask):
+            return []
+
+        labeled, num_labels = label(frontier_mask, structure=np.ones((3, 3), dtype=int))
+        clusters: List[Tuple[np.ndarray, np.ndarray]] = []
+        max_len_cells = max(6, int(round(3.0 / plan_grid.res_m)))
+
+        for cid in range(1, num_labels + 1):
+            cx, cy = np.where(labeled == cid)
+            if len(cx) < 3:
+                continue
+            # Případné dělení dlouhých shluků (> 3 m) podél hlavní osy
+            span = max(int(cx.max() - cx.min()), int(cy.max() - cy.min())) * plan_grid.res_m
+            if span > 3.0 and len(cx) >= max_len_cells:
+                pts = np.stack([cx.astype(np.float32), cy.astype(np.float32)], axis=1)
+                centered = pts - pts.mean(axis=0, keepdims=True)
+                _, _, vt = np.linalg.svd(centered, full_matrices=False)
+                proj = centered @ vt[0]
+                n_chunks = max(2, int(math.ceil(span / 2.5)))
+                bins = np.linspace(proj.min() - 1e-4, proj.max() + 1e-4, n_chunks + 1)
+                for bi in range(n_chunks):
+                    sel = (proj >= bins[bi]) & (proj < bins[bi + 1])
+                    if np.sum(sel) >= 3:
+                        clusters.append((cx[sel], cy[sel]))
+            else:
+                clusters.append((cx, cy))
+
+        return clusters
+
+    def _snap_to_cspace_free(self, plan_grid: PlanningGrid, ix: int, iy: int, max_radius_cells: int = 4) -> Optional[Tuple[int, int]]:
+        if plan_grid.in_bounds(ix, iy) and plan_grid.cspace_free[ix, iy]:
+            return ix, iy
+        best = None
+        best_d2 = 1e9
+        for dx in range(-max_radius_cells, max_radius_cells + 1):
+            nx = ix + dx
+            if nx < 0 or nx >= plan_grid.size:
+                continue
+            for dy in range(-max_radius_cells, max_radius_cells + 1):
+                ny = iy + dy
+                if ny < 0 or ny >= plan_grid.size:
+                    continue
+                if plan_grid.cspace_free[nx, ny]:
+                    d2 = dx * dx + dy * dy
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best = (nx, ny)
+        return best
+
+    def wavefront_dijkstra(
+        self, plan_grid: PlanningGrid, start_ix: int, start_iy: int
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[Tuple[int, int]]]:
+        """
+        Jeden průchod Dijkstrova algoritmu ze startovní buňky přes všechna dosažitelná `cspace_free`.
+        Vrací `(dist_m, parent_flat, start_cell)`.
+        """
+        n = plan_grid.size
+        dist = np.full((n, n), np.inf, dtype=np.float32)
+        parent = np.full((n, n), -1, dtype=np.int32)
+
+        snapped = self._snap_to_cspace_free(plan_grid, start_ix, start_iy)
+        if snapped is None:
+            return dist, parent, None
+
+        sx, sy = snapped
+        dist[sx, sy] = 0.0
+        pq: List[Tuple[float, int, int]] = [(0.0, sx, sy)]
+        free = plan_grid.cspace_free
+        cost = plan_grid.cost_20
+        res = plan_grid.res_m
+
+        neighbors = (
+            (1, 0, res),
+            (-1, 0, res),
+            (0, 1, res),
+            (0, -1, res),
+            (1, 1, res * 1.4142135),
+            (1, -1, res * 1.4142135),
+            (-1, 1, res * 1.4142135),
+            (-1, -1, res * 1.4142135),
+        )
+
+        while pq:
+            d_cur, cx, cy = heapq.heappop(pq)
+            if d_cur > dist[cx, cy] + 1e-6:
+                continue
+            cur_flat = cx * n + cy
+            for dx, dy, step_len in neighbors:
+                nx, ny = cx + dx, cy + dy
+                if nx < 0 or nx >= n or ny < 0 or ny >= n:
+                    continue
+                if not free[nx, ny]:
+                    continue
+                nd = d_cur + step_len * float(cost[nx, ny])
+                if nd < dist[nx, ny]:
+                    dist[nx, ny] = nd
+                    parent[nx, ny] = cur_flat
+                    heapq.heappush(pq, (nd, nx, ny))
+
+        return dist, parent, (sx, sy)
+
+    def _reconstruct_path(
+        self,
+        plan_grid: PlanningGrid,
+        parent: np.ndarray,
+        start_cell: Tuple[int, int],
+        goal_cell: Tuple[int, int],
+    ) -> List[Tuple[float, float]]:
+        n = plan_grid.size
+        path_cells: List[Tuple[int, int]] = []
+        cx, cy = goal_cell
+        sx, sy = start_cell
+        guard = n * n
+        while guard > 0:
+            path_cells.append((cx, cy))
+            if cx == sx and cy == sy:
+                break
+            pflat = int(parent[cx, cy])
+            if pflat < 0:
+                break
+            cx, cy = pflat // n, pflat % n
+            guard -= 1
+        path_cells.reverse()
+
+        # Ředění na krok ~0.40 m (2 buňky po 20 cm) + vždy ponechat poslední bod
+        if len(path_cells) <= 2:
+            return [plan_grid.idx_to_world(ix, iy) for ix, iy in path_cells]
+
+        pts = [plan_grid.idx_to_world(path_cells[0][0], path_cells[0][1])]
+        last_pt = pts[0]
+        for ix, iy in path_cells[1:-1]:
+            wx, wy = plan_grid.idx_to_world(ix, iy)
+            if math.hypot(wx - last_pt[0], wy - last_pt[1]) >= 0.38:
+                pts.append((wx, wy))
+                last_pt = (wx, wy)
+        pts.append(plan_grid.idx_to_world(path_cells[-1][0], path_cells[-1][1]))
+        return pts
+
+    def _has_line_of_sight(
+        self, plan_grid: PlanningGrid, x0: float, y0: float, x1: float, y1: float
+    ) -> bool:
+        ix0, iy0 = plan_grid.world_to_idx(x0, y0)
+        ix1, iy1 = plan_grid.world_to_idx(x1, y1)
+        for ix, iy in _bresenham_cells(ix0, iy0, ix1, iy1):
+            if not plan_grid.in_bounds(ix, iy):
+                return False
+            if plan_grid.obs_20[ix, iy]:
+                return False
+        return True
+
+    def _find_viewpoint_for_cluster(
+        self,
+        plan_grid: PlanningGrid,
+        cx_arr: np.ndarray,
+        cy_arr: np.ndarray,
+        wave_dist: np.ndarray,
+    ) -> Optional[Tuple[int, int, float, float, float, float, float, bool]]:
+        """
+        Najde nejvhodnější dosažitelný pozorovací bod `(vx_idx, vy_idx, vx, vy, vyaw, fx, fy, is_boundary)` pro daný shluk frontierů.
+        """
+        fxs, fys = [], []
+        for ix, iy in zip(cx_arr, cy_arr):
+            wx, wy = plan_grid.idx_to_world(int(ix), int(iy))
+            fxs.append(wx)
+            fys.append(wy)
+        fx = float(np.mean(fxs))
+        fy = float(np.mean(fys))
+
+        # Směr do UNKNOWN buněk v okolí těžiště frontieru
+        st = plan_grid.state_20
+        ux_sum, uy_sum = 0.0, 0.0
+        has_boundary = False
+        for ix, iy in zip(cx_arr, cy_arr):
+            wx, wy = plan_grid.idx_to_world(int(ix), int(iy))
+            if math.hypot(wx, wy) >= self.radius_m - 1.5:
+                has_boundary = True
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = int(ix) + dx, int(iy) + dy
+                if not plan_grid.in_bounds(nx, ny):
+                    continue
+                if st[nx, ny] == STATE_UNKNOWN and plan_grid.within_limit[nx, ny]:
+                    ux_sum += dx
+                    uy_sum += dy
+                elif plan_grid.obs_20[nx, ny]:
+                    has_boundary = True
+
+        u_norm = math.hypot(ux_sum, uy_sum)
+        if u_norm < 1e-6:
+            # Fallback směr od středu
+            r = math.hypot(fx, fy)
+            ux, uy = (fx / r, fy / r) if r > 1e-3 else (1.0, 0.0)
+        else:
+            ux, uy = ux_sum / u_norm, uy_sum / u_norm
+
+        base_angle = math.atan2(uy, ux)
+        best_cand = None
+        best_dist = float("inf")
+
+        for d_view in (2.0, 1.5, 2.6, 1.0, 0.4):
+            for ang_off_deg in (0.0, -25.0, 25.0, -55.0, 55.0, 180.0):
+                ang = base_angle + math.radians(ang_off_deg)
+                cand_x = fx - d_view * math.cos(ang)
+                cand_y = fy - d_view * math.sin(ang)
+                if math.hypot(cand_x, cand_y) > self.radius_m - 0.35:
+                    continue
+                vix, viy = plan_grid.world_to_idx(cand_x, cand_y)
+                if not plan_grid.in_bounds(vix, viy):
+                    continue
+                if not plan_grid.cspace_free[vix, viy]:
+                    continue
+                if plan_grid.dist_m[vix, viy] < self.viewpoint_clearance_m:
+                    continue
+                wd = float(wave_dist[vix, viy])
+                if not math.isfinite(wd):
+                    continue
+                if not self._has_line_of_sight(plan_grid, cand_x, cand_y, fx, fy):
+                    continue
+                if wd < best_dist:
+                    best_dist = wd
+                    vyaw = math.atan2(fy - cand_y, fx - cand_x)
+                    vx_w, vy_w = plan_grid.idx_to_world(vix, viy)
+                    best_cand = (vix, viy, vx_w, vy_w, vyaw, fx, fy, has_boundary)
+            if best_cand is not None:
+                break
+
+        return best_cand
+
+    def select_next_target(
+        self,
+        plan_grid: PlanningGrid,
+        robot_x: float,
+        robot_y: float,
+        robot_yaw_rad: float,
+        current_target: Optional[FrontierTarget] = None,
+        now: float = 0.0,
+    ) -> Tuple[Optional[FrontierTarget], int]:
+        """
+        Vybere nejlepší další pozorovací bod frontieru a vrátí `(FrontierTarget | None, počet_shluků)`.
+        """
+        clusters = self.detect_frontier_clusters(plan_grid, now=now)
+        if not clusters:
+            return None, 0
+
+        rix, riy = plan_grid.world_to_idx(robot_x, robot_y)
+        wave_dist, parent, start_cell = self.wavefront_dijkstra(plan_grid, rix, riy)
+        if start_cell is None:
+            return None, len(clusters)
+
+        best_target: Optional[FrontierTarget] = None
+        best_score = float("inf")
+
+        for cid, (cx_arr, cy_arr) in enumerate(clusters):
+            vp = self._find_viewpoint_for_cluster(plan_grid, cx_arr, cy_arr, wave_dist)
+            if vp is None:
+                continue
+            vix, viy, vx, vy, vyaw, fx, fy, is_boundary = vp
+            d_path = float(wave_dist[vix, viy])
+            gain = len(cx_arr)
+
+            # Odhad natočení na začátku trasy k viewpointu
+            ang_to_vp = math.atan2(vy - robot_y, vx - robot_x)
+            turn_pen = abs(wrap_pi(ang_to_vp - robot_yaw_rad)) / math.pi
+
+            b_boundary = 1.0 if is_boundary else 0.0
+            b_micro = 1.0 if (4 <= gain <= 20 and d_path < 6.0) else 0.0
+            b_hyst = 0.0
+            if current_target is not None:
+                if math.hypot(vx - current_target.viewpoint_x, vy - current_target.viewpoint_y) < 1.5:
+                    b_hyst = 1.0
+
+            score = (
+                1.0 * d_path
+                + 2.5 * turn_pen
+                - 0.08 * gain
+                - 3.0 * b_boundary
+                - 4.0 * b_micro
+                - 3.5 * b_hyst
+            )
+
+            if score < best_score:
+                best_score = score
+                path_xy = self._reconstruct_path(plan_grid, parent, start_cell, (vix, viy))
+                best_target = FrontierTarget(
+                    cluster_id=cid,
+                    viewpoint_x=vx,
+                    viewpoint_y=vy,
+                    viewpoint_yaw_rad=vyaw,
+                    frontier_x=fx,
+                    frontier_y=fy,
+                    gain_cells=gain,
+                    path_dist_m=d_path,
+                    path_xy=path_xy,
+                    is_boundary=is_boundary,
+                    score=score,
+                )
+
+        return best_target, len(clusters)
+
+    def plan_path_to(
+        self,
+        plan_grid: PlanningGrid,
+        robot_x: float,
+        robot_y: float,
+        goal_x: float,
+        goal_y: float,
+    ) -> List[Tuple[float, float]]:
+        """Naplánuje cestu po bezpečném C-space z aktuální polohy k zadanému cíli (např. domů (0, 0))."""
+        rix, riy = plan_grid.world_to_idx(robot_x, robot_y)
+        gix, giy = plan_grid.world_to_idx(goal_x, goal_y)
+
+        wave_dist, parent, start_cell = self.wavefront_dijkstra(plan_grid, rix, riy)
+        if start_cell is None:
+            return []
+
+        snapped_goal = self._snap_to_cspace_free(plan_grid, gix, giy, max_radius_cells=6)
+        if snapped_goal is None:
+            return []
+
+        gx, gy = snapped_goal
+        if not math.isfinite(float(wave_dist[gx, gy])):
+            return []
+
+        return self._reconstruct_path(plan_grid, parent, start_cell, (gx, gy))

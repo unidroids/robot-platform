@@ -1,0 +1,415 @@
+# pilot_explore/test_pilot_explore.py
+import asyncio
+import ctypes
+import json
+import math
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Callable, Tuple
+
+import numpy as np
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from pilot_explore.frontier_planner import FrontierExplorer
+from pilot_explore.grid_map import (
+    STATE_FREE,
+    STATE_OBSTACLE_3D,
+    STATE_TERRAIN_HAZARD,
+    STATE_UNKNOWN,
+    TraversabilityGridMap,
+)
+from pilot_explore.main import handle_client, parse_start_args
+from pilot_explore.motion_controller import (
+    ExploreMotionController,
+    NAV_FINISHED,
+    NAV_INIT_SCAN,
+    NAV_RETURNING_HOME,
+)
+from pilot_explore.pose_tracker import ExplorePose, ExplorePoseTracker, wrap_pi
+from pilot_explore.service import ExplorePilotService
+from pilot_explore.shm_reader import (
+    CellClass,
+    DeskewedLidarRingShmC,
+    DeskewedPointPodC,
+    DeskewedScanSlotC,
+    DeskewedShmReader,
+    K_CELL_SIZE_M,
+    K_GRID_N,
+    K_PATCH_SIZE_M,
+    SurfacePatchPodC,
+    init_test_shm_buffer,
+    write_test_slot,
+)
+
+
+def synthesize_surface_patch(
+    rx: float,
+    ry: float,
+    ryaw: float,
+    is_obstacle_fn: Callable[[float, float], bool],
+    max_ground_range_m: float = 4.6,
+    max_obs_range_m: float = 5.8,
+) -> Tuple[np.ndarray, float]:
+    """
+    Rychlý 2D raycaster předního 180° zorného pole Unitree L2 pro end-to-end simulaci.
+    Vrací `(cls_grid (120, 120), front_corridor_obs_m)`.
+    """
+    cls_grid = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+    angles = np.linspace(-math.radians(86.0), math.radians(86.0), 73)
+    steps = np.arange(0.25, max_obs_range_m, 0.10)
+    cos_y = math.cos(ryaw)
+    sin_y = math.sin(ryaw)
+
+    front_min = 15.0
+    half_p = 0.5 * K_PATCH_SIZE_M
+
+    for th in angles:
+        ct, st = math.cos(th), math.sin(th)
+        for r in steps:
+            xb = 0.22 + r * ct
+            yb = r * st
+            wx = rx + cos_y * xb - sin_y * yb
+            wy = ry + sin_y * xb + cos_y * yb
+            ix = int(math.floor((xb + half_p) / K_CELL_SIZE_M))
+            iy = int(math.floor((yb + half_p) / K_CELL_SIZE_M))
+            if ix < 0 or ix >= K_GRID_N or iy < 0 or iy >= K_GRID_N:
+                break
+
+            if is_obstacle_fn(wx, wy):
+                cls_grid[ix, iy] = CellClass.OBSTACLE
+                if abs(yb) <= 0.42 and xb > 0.0:
+                    front_min = min(front_min, math.hypot(xb, yb))
+                break
+            elif r <= max_ground_range_m:
+                cls_grid[ix, iy] = CellClass.SMOOTH
+
+    return cls_grid, front_min
+
+
+class TestDeskewedShmReader(unittest.TestCase):
+    def test_ctypes_sizes_match_cpp_header(self):
+        self.assertEqual(ctypes.sizeof(DeskewedPointPodC), 20)
+        self.assertEqual(ctypes.sizeof(SurfacePatchPodC), 63776)
+        self.assertEqual(ctypes.sizeof(DeskewedScanSlotC), 227824)
+        self.assertEqual(ctypes.sizeof(DeskewedLidarRingShmC), 7290392)
+
+    def test_seqlock_roundtrip_and_torn_write_rejection(self):
+        buf = init_test_shm_buffer()
+        reader = DeskewedShmReader()
+        self.assertTrue(reader.attach_buffer(buf))
+
+        cls_in = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_in[70, 60] = CellClass.OBSTACLE
+        cls_in[68, 60] = CellClass.SMOOTH
+        bpts = np.array([[1.2, 0.1, 0.0]], dtype=np.float32)
+
+        write_test_slot(
+            buf,
+            seq=3,
+            cls_grid=cls_in,
+            min_corridor_cor_m=1.45,
+            min_corridor_clear_m=1.05,
+            t_ref_ns=123456789,
+            boundary_xyz=bpts,
+        )
+
+        frame = reader.read_latest()
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame.seq, 3)
+        self.assertAlmostEqual(frame.min_corridor_clear_m, 1.05, places=3)
+        self.assertEqual(int(frame.cls_grid[70, 60]), CellClass.OBSTACLE)
+        self.assertEqual(int(frame.cls_grid[68, 60]), CellClass.SMOOTH)
+        self.assertEqual(frame.boundary_xyz.shape, (1, 3))
+
+        # Simulace probíhajícího zápisu (lichý seq_guard) -> čtenář musí odmítnout
+        ring = DeskewedLidarRingShmC.from_buffer(buf)
+        ring.slots[3 % 32].seq_guard = 5
+        self.assertIsNone(reader.read_slot(3))
+
+
+class TestExplorePoseTracker(unittest.TestCase):
+    def test_relative_origin_anchoring_and_fallback(self):
+        tr = ExplorePoseTracker()
+        # Robot už před misí stál na (10, 5) s natočením +90° (CCW)
+        tr.update_local_odom({"ready": True, "x_m": 10.0, "y_m": 5.0, "yaw_deg": 90.0}, now=1.0)
+        self.assertTrue(tr.pose.valid)
+        self.assertAlmostEqual(tr.pose.x_m, 0.0, places=4)
+        self.assertAlmostEqual(tr.pose.y_m, 0.0, places=4)
+        self.assertAlmostEqual(tr.pose.yaw_rad, 0.0, places=4)
+
+        # Robot se posune o +2 m ve svém směru (+Y ve starém rámci -> +X v explore rámci)
+        tr.update_local_odom({"ready": True, "x_m": 10.0, "y_m": 7.0, "yaw_deg": 90.0}, now=1.2)
+        self.assertAlmostEqual(tr.pose.x_m, 2.0, places=4)
+        self.assertAlmostEqual(tr.pose.y_m, 0.0, places=4)
+        self.assertAlmostEqual(tr.distance_from_start_m(), 2.0, places=4)
+
+        # Čerstvý LOCAL_ODOM má přednost před LIDAR_ODO
+        tr.update_lidar_odo({"pose_x": 99.0, "pose_y": 99.0, "pose_yaw": 0.0, "rmse_m": 0.025}, now=1.3)
+        self.assertAlmostEqual(tr.pose.x_m, 2.0, places=4)
+        self.assertAlmostEqual(tr.pose.rmse_m, 0.025, places=4)
+
+        # Po vypršení LOCAL_ODOM (> 0.6 s) převezme řízení LIDAR_ODO_FALLBACK
+        tr.update_lidar_odo({"pose_x": 100.0, "pose_y": 99.0, "pose_yaw": 0.1}, now=2.1)
+        self.assertEqual(tr.pose.source, "LIDAR_ODO_FALLBACK")
+        self.assertAlmostEqual(tr.pose.x_m, 1.0, places=4)
+
+
+class TestTraversabilityGridMap(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_ground_confirmation_and_no_double_inflation_doorway(self):
+        gmap = TraversabilityGridMap(radius_m=8.0, cell_size_m=0.10, pad_m=2.0)
+        # Vytvoříme hladkou podlahu a dvě zdi nechávající průchod šířky 1.1 m (y in [-0.55, +0.55])
+        cls_grid = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(60, 105):  # x in [0, 4.5 m]
+            for iy in range(45, 76):  # y in [-1.5, +1.6 m]
+                yb = -6.0 + (iy + 0.5) * 0.10
+                xb = -6.0 + (ix + 0.5) * 0.10
+                if abs(xb - 2.0) < 0.15 and abs(yb) >= 0.55:
+                    cls_grid[ix, iy] = CellClass.OBSTACLE
+                else:
+                    cls_grid[ix, iy] = CellClass.SMOOTH
+
+        gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid)
+        # Body mimo patch zůstávají UNKNOWN
+        ix_far, iy_far = gmap.world_to_idx_10(-4.0, -4.0)
+        self.assertEqual(int(gmap.cell_state[ix_far, iy_far]), STATE_UNKNOWN)
+
+        # Průchod šířky 1.10 m musí zůstat uprostřed průjezdný pro C-space s hard_radius=0.38 m!
+        plan = gmap.build_planning_grid(hard_radius_m=0.38)
+        dix, diy = plan.world_to_idx(2.0, 0.0)
+        self.assertTrue(bool(plan.cspace_free[dix, diy]))
+
+    def test_save_outputs_creates_artifacts_and_polygons(self):
+        gmap = TraversabilityGridMap(radius_m=6.0, cell_size_m=0.10, pad_m=2.0)
+        cls_grid = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(40, 80):
+            for iy in range(40, 80):
+                xb = -6.0 + (ix + 0.5) * 0.10
+                yb = -6.0 + (iy + 0.5) * 0.10
+                if abs(xb) > 1.7 or abs(yb) > 1.7:
+                    cls_grid[ix, iy] = CellClass.OBSTACLE
+                else:
+                    cls_grid[ix, iy] = CellClass.SMOOTH
+        gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid)
+        paths = gmap.save_outputs(Path(self.tmp_dir), [(0.0, 0.0), (0.5, 0.0)])
+        for key in ("npz", "polygon", "preview", "summary"):
+            self.assertTrue(os.path.exists(paths[key]))
+        with open(paths["polygon"], "r", encoding="utf-8") as f:
+            poly = json.load(f)
+        self.assertGreaterEqual(poly["polygon_count"], 1)
+        self.assertEqual(poly["dominant_cause"], "OBSTACLE_3D")
+
+
+class TestMotionController(unittest.TestCase):
+    def test_flu_steering_signs_bumper_and_geofence(self):
+        ctrl = ExploreMotionController(radius_m=10.0, max_speed_cms=100.0, scan_on_start=False)
+        ctrl.start()
+
+        # Cíl vlevo (+Y): pravé kolo musí jet rychleji než levé (CCW otáčení vlevo)
+        pose = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+        v, w = ctrl._follow_path_cmd(pose, [(2.0, 0.8)], goal_dist_m=2.1, max_spd_cms=80.0)
+        l, r = ctrl._diff_to_wheels(v, w)
+        self.assertGreater(r, l)
+
+        # Tvrdý nárazník <= 0.70 m vynuluje dopřednou rychlost
+        v_safe, _, em = ctrl._apply_safety_guards(pose, 80.0, 0.0, obstacle_m=0.65)
+        self.assertEqual(v_safe, 0.0)
+        self.assertTrue(em)
+
+        # Geofence na okraji kruhu mířící ven musí zastavit dopřednou jízdu
+        edge_pose = ExplorePose(x_m=9.85, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+        v_geo, w_geo, em_geo = ctrl._apply_safety_guards(edge_pose, 80.0, 0.0, obstacle_m=5.0)
+        self.assertEqual(v_geo, 0.0)
+        self.assertTrue(em_geo)
+        self.assertNotEqual(w_geo, 0.0)
+
+
+class TestExploreEndToEndSimulation(unittest.TestCase):
+    def _run_simulation(
+        self, radius_m: float, is_obstacle_fn: Callable[[float, float], bool], max_ticks: int = 1600
+    ) -> Tuple[str, float, float, TraversabilityGridMap]:
+        gmap = TraversabilityGridMap(radius_m=radius_m, cell_size_m=0.10, pad_m=2.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+        planner = FrontierExplorer(radius_m=radius_m, viewpoint_clearance_m=0.40)
+        ctrl = ExploreMotionController(radius_m=radius_m, max_speed_cms=110.0, scan_on_start=True)
+        ctrl.start()
+
+        rx, ry, ryaw = 0.0, 0.0, 0.0
+        dt = 0.1
+        target = None
+        frontiers_count = 0
+        home_path = []
+        plan_grid = gmap.build_planning_grid(hard_radius_m=0.38)
+        obs_m = 5.0
+        max_r_seen = 0.0
+
+        for tick in range(max_ticks):
+            now = tick * dt
+            pose = ExplorePose(x_m=rx, y_m=ry, yaw_rad=ryaw, valid=True, ts_mono=now)
+
+            # Každých 0.3 s (~3.3 Hz) vyčteme nový sken a přeplánujeme mapu + frontier
+            if tick % 3 == 0:
+                cls_grid, obs_m = synthesize_surface_patch(rx, ry, ryaw, is_obstacle_fn)
+                gmap.integrate_surface_patch(rx, ry, ryaw, cls_grid)
+                plan_grid = gmap.build_planning_grid(hard_radius_m=0.38)
+                if ctrl.nav_state == NAV_RETURNING_HOME:
+                    home_path = planner.plan_path_to(plan_grid, rx, ry, 0.0, 0.0)
+                else:
+                    target, frontiers_count = planner.select_next_target(
+                        plan_grid, rx, ry, ryaw, current_target=target, now=now
+                    )
+            else:
+                _, obs_m = synthesize_surface_patch(rx, ry, ryaw, is_obstacle_fn)
+
+            out = ctrl.step(
+                now=now,
+                pose=pose,
+                obstacle_m=obs_m,
+                target=target,
+                frontiers_remaining=frontiers_count,
+                home_path=home_path,
+                plan_grid=plan_grid,
+                frames_integrated=gmap.frames_integrated,
+            )
+            if out.event == "BLACKLIST_TARGET" and target is not None:
+                planner.blacklist_region(target.frontier_x, target.frontier_y, radius_m=1.2, now=now)
+                target = None
+            elif out.event == "FORCE_REPLAN":
+                target, frontiers_count = planner.select_next_target(
+                    plan_grid, rx, ry, ryaw, current_target=None, now=now
+                )
+
+            if out.nav_state == NAV_FINISHED:
+                return out.nav_state, math.hypot(rx, ry), max_r_seen, gmap
+
+            # Kinematický krok robota
+            v_ms = 0.5 * (out.left_cms + out.right_cms) / 100.0
+            w_rads = (out.right_cms - out.left_cms) / 53.0
+            ryaw = wrap_pi(ryaw + w_rads * dt)
+            nx = rx + v_ms * dt * math.cos(ryaw)
+            ny = ry + v_ms * dt * math.sin(ryaw)
+            self.assertFalse(is_obstacle_fn(nx, ny), f"Kolize v bodě ({nx:.2f}, {ny:.2f})")
+            rx, ry = nx, ny
+            max_r_seen = max(max_r_seen, math.hypot(rx, ry))
+
+        return ctrl.nav_state, math.hypot(rx, ry), max_r_seen, gmap
+
+    def test_scenario_a_walled_room_with_pillar(self):
+        """Scénář A: uzavřená místnost 7x7 m se sloupem -> úplný průzkum a návrat na (0, 0)."""
+        def room_obs(x: float, y: float) -> bool:
+            if abs(x) >= 3.4 or abs(y) >= 3.4:
+                return True
+            if math.hypot(x - 1.6, y - 1.4) <= 0.45:
+                return True
+            return False
+
+        final_state, home_err, _, gmap = self._run_simulation(radius_m=6.0, is_obstacle_fn=room_obs, max_ticks=1400)
+        self.assertEqual(final_state, NAV_FINISHED)
+        self.assertLess(home_err, 0.55)
+        stats = gmap.compute_stats()
+        # Dosažitelná plocha místnosti 6.8x6.8 minus sloup ~ 45 m² (v mapě včetně stěn)
+        self.assertGreater(stats["traversable_m2"], 36.0)
+        self.assertGreater(stats["obstacle_m2"], 5.0)
+
+    def test_scenario_b_open_field_with_fence_and_geofence(self):
+        """Scénář B: otevřená plocha s jedním plotem a kruhovým limitem R=5 m."""
+        def field_obs(x: float, y: float) -> bool:
+            return x >= 3.6 and abs(y) <= 3.5
+
+        final_state, home_err, max_r_seen, gmap = self._run_simulation(radius_m=5.0, is_obstacle_fn=field_obs, max_ticks=1600)
+        self.assertEqual(final_state, NAV_FINISHED)
+        self.assertLess(home_err, 0.55)
+        self.assertLessEqual(max_r_seen, 5.15)
+        self.assertGreater(gmap.compute_stats()["traversable_m2"], 55.0)
+
+
+class TestPilotExploreTCP(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.test_port = 19106
+        cls.service = ExplorePilotService()
+        cls.ready = threading.Event()
+
+        def run_server():
+            async def amain():
+                cls.stop_event = asyncio.Event()
+                holder = {"task": None}
+                cls.server = await asyncio.start_server(
+                    lambda r, w: handle_client(r, w, cls.service, holder, oow_port=29999),
+                    "127.0.0.1",
+                    cls.test_port,
+                )
+                cls.ready.set()
+                async with cls.server:
+                    await cls.stop_event.wait()
+
+            cls.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(cls.loop)
+            cls.loop.run_until_complete(amain())
+            cls.loop.close()
+
+        cls.thread = threading.Thread(target=run_server, daemon=True)
+        cls.thread.start()
+        cls.ready.wait(timeout=2.0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.service.shutdown()
+        cls.loop.call_soon_threadsafe(cls.stop_event.set)
+        cls.thread.join(timeout=1.5)
+
+    def _cmd(self, cmd: str) -> str:
+        with socket.create_connection(("127.0.0.1", self.test_port), timeout=2.0) as s:
+            s.sendall((cmd + "\n").encode("utf-8"))
+            with s.makefile("r", encoding="utf-8") as f:
+                return f.readline().strip()
+
+    def test_tcp_commands_lifecycle(self):
+        self.assertEqual(self._cmd("PING"), "PONG PILOT_EXPLORE")
+        self.assertTrue(self._cmd("START -5").startswith("ERR:"))
+        self.assertTrue(self._cmd("START {bad_json").startswith("ERR:"))
+
+        self.assertEqual(self._cmd('START {"radius_m": 15, "require_oow": false}'), "OK")
+        st = json.loads(self._cmd("STATUS"))
+        self.assertEqual(st["state"], "RUNNING")
+        self.assertEqual(st["radius_limit_m"], 15.0)
+
+        self.assertEqual(self._cmd("PAUSE"), "OK")
+        self.assertEqual(json.loads(self._cmd("STATUS"))["state"], "PAUSED")
+
+        self.assertEqual(self._cmd("RESUME"), "OK")
+        self.assertEqual(self._cmd("RETURN_HOME"), "OK")
+        st2 = json.loads(self._cmd("STATUS"))
+        self.assertEqual(st2["nav_state"], NAV_RETURNING_HOME)
+
+        self.assertEqual(self._cmd("STOP"), "OK")
+        self.assertEqual(json.loads(self._cmd("STATUS"))["state"], "STOPPED")
+
+        # Výchozí START bez parametrů -> radius 50 m
+        self.assertEqual(self._cmd("START"), "OK")
+        self.assertEqual(json.loads(self._cmd("STATUS"))["radius_limit_m"], 50.0)
+        self.assertEqual(self._cmd("STOP"), "OK")
+
+    def test_parse_start_args(self):
+        self.assertEqual(parse_start_args(""), (True, {"radius_m": 50.0}))
+        self.assertEqual(parse_start_args("25"), (True, {"radius_m": 25.0}))
+        self.assertFalse(parse_start_args("abc")[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,436 @@
+# pilot_explore/motion_controller.py
+"""
+10Hz pohybový regulátor a stavový automat `nav_state` pro `pilot_explore`.
+Pravotočivý lokální souřadný systém FLU:
+- +X vpřed při startu, +Y vlevo, `yaw_rad` proti směru hodinových ručiček (CCW +).
+- Diferenciální řízení: kladné zatočení `omega > 0` (vlevo) -> pravé kolo rychlejší než levé.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+try:
+    from .frontier_planner import FrontierTarget
+    from .grid_map import PlanningGrid
+    from .pose_tracker import ExplorePose, wrap_pi
+except (ImportError, ValueError):
+    from frontier_planner import FrontierTarget
+    from grid_map import PlanningGrid
+    from pose_tracker import ExplorePose, wrap_pi
+
+
+NAV_IDLE = "IDLE"
+NAV_INIT_SCAN = "INIT_SCAN"
+NAV_EXPLORING = "EXPLORING"
+NAV_BOUNDARY_SCAN = "BOUNDARY_SCAN"
+NAV_AVOIDING = "AVOIDING"
+NAV_ESCAPE = "ESCAPE"
+NAV_RETURNING_HOME = "RETURNING_HOME"
+NAV_FINISHED = "FINISHED"
+
+
+@dataclass
+class ControlOutput:
+    left_cms: float
+    right_cms: float
+    target_v_cms: float
+    nav_state: str
+    nav_info: str
+    event: str = ""  # "", "FINISHED", "BLACKLIST_TARGET", "FORCE_REPLAN"
+
+
+class ExploreMotionController:
+    STOP_DISTANCE_M = 0.70
+    SLOW_DISTANCE_M = 1.60
+    AVOID_DISTANCE_M = 1.15
+    INPLACE_TURN_RAD = math.radians(52.0)
+
+    def __init__(
+        self,
+        radius_m: float = 50.0,
+        max_speed_cms: float = 85.0,
+        max_pwm: int = 160,
+        wheelbase_mm: float = 530.0,
+        scan_on_start: bool = True,
+    ) -> None:
+        self.radius_m = float(radius_m)
+        self.max_speed_cms = min(float(max_speed_cms), 160.0)
+        self.max_pwm = int(max_pwm)
+        self.wheelbase_mm = float(wheelbase_mm)
+        self.scan_on_start = bool(scan_on_start)
+
+        self.nav_state = NAV_IDLE
+        self.nav_info = ""
+
+        # Stav úvodní 360° otočky
+        self._init_accum_yaw_rad = 0.0
+        self._init_prev_yaw_rad: Optional[float] = None
+
+        # Sledování cíle & boundary scan
+        self._dwell_start_ts: Optional[float] = None
+        self._dwell_target_xy: Optional[Tuple[float, float]] = None
+
+        # Blokování / ESCAPE
+        self._blocked_since_ts: Optional[float] = None
+        self._escape_phase: str = ""
+        self._escape_start_ts: float = 0.0
+        self._escape_start_xy: Optional[Tuple[float, float]] = None
+        self._escape_turn_dir: float = 1.0
+
+        # Omezení zrychlení
+        self._last_v_cms = 0.0
+        self._last_w_cms = 0.0
+        self.max_fwd_accel_step = 15.0
+        self.max_brk_accel_step = 35.0
+        self.max_ang_accel_step = 25.0
+        self.max_centrifugal_accel = 0.45
+
+    def start(self) -> None:
+        self._init_accum_yaw_rad = 0.0
+        self._init_prev_yaw_rad = None
+        self._dwell_start_ts = None
+        self._dwell_target_xy = None
+        self._blocked_since_ts = None
+        self._escape_phase = ""
+        self._last_v_cms = 0.0
+        self._last_w_cms = 0.0
+        if self.scan_on_start:
+            self.nav_state = NAV_INIT_SCAN
+            self.nav_info = "Úvodní 360° sken okolí"
+        else:
+            self.nav_state = NAV_EXPLORING
+            self.nav_info = "Hledám první frontier"
+
+    def request_return_home(self) -> None:
+        if self.nav_state not in (NAV_IDLE, NAV_FINISHED):
+            self.nav_state = NAV_RETURNING_HOME
+            self.nav_info = "Návrat na start (0, 0)"
+            self._blocked_since_ts = None
+            self._dwell_start_ts = None
+
+    def reset_velocity_ramp(self) -> None:
+        self._last_v_cms = 0.0
+        self._last_w_cms = 0.0
+
+    def _diff_to_wheels(self, v_fwd_cms: float, omega_rad_s: float) -> Tuple[float, float]:
+        """Převede dopřednou rychlost [cm/s] a CCW úhlovou rychlost [rad/s] na kola (levé, pravé)."""
+        half_track_cm = 0.5 * (self.wheelbase_mm / 10.0)
+        dw_cms = omega_rad_s * half_track_cm
+        left = v_fwd_cms - dw_cms
+        right = v_fwd_cms + dw_cms
+        return left, right
+
+    def _apply_accel_and_limits(
+        self,
+        target_left: float,
+        target_right: float,
+        emergency_brake: bool = False,
+    ) -> Tuple[float, float]:
+        # Kontrola dostředivého zrychlení
+        v_m_s = ((target_left + target_right) * 0.5) / 100.0
+        w_rad_s = (target_right - target_left) / (self.wheelbase_mm / 10.0)
+        a_c = abs(v_m_s * w_rad_s)
+        if a_c > self.max_centrifugal_accel and a_c > 1e-6:
+            scale = math.sqrt(self.max_centrifugal_accel / a_c)
+            target_left *= scale
+            target_right *= scale
+
+        v_tgt = 0.5 * (target_left + target_right)
+        w_tgt = 0.5 * (target_right - target_left)
+
+        dv = v_tgt - self._last_v_cms
+        brk_lim = self.max_brk_accel_step if emergency_brake else 22.0
+        if dv > self.max_fwd_accel_step:
+            v_tgt = self._last_v_cms + self.max_fwd_accel_step
+        elif dv < -brk_lim:
+            v_tgt = self._last_v_cms - brk_lim
+
+        dw = w_tgt - self._last_w_cms
+        if dw > self.max_ang_accel_step:
+            w_tgt = self._last_w_cms + self.max_ang_accel_step
+        elif dw < -self.max_ang_accel_step:
+            w_tgt = self._last_w_cms - self.max_ang_accel_step
+
+        self._last_v_cms = v_tgt
+        self._last_w_cms = w_tgt
+
+        left = max(-self.max_speed_cms, min(self.max_speed_cms, v_tgt - w_tgt))
+        right = max(-self.max_speed_cms, min(self.max_speed_cms, v_tgt + w_tgt))
+        return left, right
+
+    @staticmethod
+    def _pick_lookahead_point(
+        path_xy: List[Tuple[float, float]],
+        rx: float,
+        ry: float,
+        lookahead_m: float = 1.0,
+    ) -> Tuple[float, float]:
+        if len(path_xy) == 1:
+            return path_xy[0]
+        # Najdeme nejbližší bod na trase a z něj jdeme vpřed o lookahead_m
+        best_i = 0
+        best_d = float("inf")
+        for i, (px, py) in enumerate(path_xy):
+            d = math.hypot(px - rx, py - ry)
+            if d < best_d:
+                best_d = d
+                best_i = i
+        for i in range(best_i, len(path_xy)):
+            px, py = path_xy[i]
+            if math.hypot(px - rx, py - ry) >= lookahead_m:
+                return px, py
+        return path_xy[-1]
+
+    def _follow_path_cmd(
+        self,
+        pose: ExplorePose,
+        path_xy: List[Tuple[float, float]],
+        goal_dist_m: float,
+        max_spd_cms: float,
+    ) -> Tuple[float, float]:
+        lx, ly = self._pick_lookahead_point(path_xy, pose.x_m, pose.y_m, lookahead_m=1.0)
+        target_yaw = math.atan2(ly - pose.y_m, lx - pose.x_m)
+        yaw_err = wrap_pi(target_yaw - pose.yaw_rad)
+
+        # Otočení na místě při velkém úhlovém rozdílu
+        if abs(yaw_err) > self.INPLACE_TURN_RAD:
+            w_rad_s = math.copysign(min(0.65, max(0.30, abs(yaw_err) * 0.9)), yaw_err)
+            return 0.0, w_rad_s
+
+        # Plynulý Pure-Pursuit
+        turn_factor = math.exp(-((abs(yaw_err) / math.radians(40.0)) ** 2))
+        v_cms = max_spd_cms * turn_factor
+        if goal_dist_m < 1.0:
+            v_cms = min(v_cms, max(28.0, max_spd_cms * (0.4 + 0.6 * goal_dist_m)))
+        w_rad_s = max(-0.85, min(0.85, 1.45 * yaw_err))
+        return v_cms, w_rad_s
+
+    def _apply_safety_guards(
+        self,
+        pose: ExplorePose,
+        v_fwd_cms: float,
+        w_rad_s: float,
+        obstacle_m: float,
+    ) -> Tuple[float, float, bool]:
+        """Tvrdý nárazník 70 cm + kruhový geozámek R_limit."""
+        emergency = False
+        # 1. Tvrdý nárazník 70 cm
+        if obstacle_m > 0.0 and obstacle_m <= self.STOP_DISTANCE_M and v_fwd_cms > 0.0:
+            v_fwd_cms = 0.0
+            emergency = True
+        elif obstacle_m > self.STOP_DISTANCE_M and obstacle_m < self.SLOW_DISTANCE_M and v_fwd_cms > 0.0:
+            scale = (obstacle_m - self.STOP_DISTANCE_M) / (self.SLOW_DISTANCE_M - self.STOP_DISTANCE_M)
+            v_fwd_cms = min(v_fwd_cms, self.max_speed_cms * max(0.18, scale))
+
+        # 2. Kruhový geozámek (zákaz vyjetí za R_limit - 0.20 m ven z kruhu)
+        r = math.hypot(pose.x_m, pose.y_m)
+        if r >= self.radius_m - 0.20 and v_fwd_cms > 0.0:
+            outward_dot = pose.x_m * math.cos(pose.yaw_rad) + pose.y_m * math.sin(pose.yaw_rad)
+            if outward_dot > 0.0:
+                v_fwd_cms = 0.0
+                emergency = True
+                # Natočení dovnitř kruhu
+                inward_yaw = math.atan2(-pose.y_m, -pose.x_m)
+                in_err = wrap_pi(inward_yaw - pose.yaw_rad)
+                if abs(w_rad_s) < 0.25:
+                    w_rad_s = math.copysign(0.50, in_err)
+
+        return v_fwd_cms, w_rad_s, emergency
+
+    def step(
+        self,
+        now: float,
+        pose: ExplorePose,
+        obstacle_m: float,
+        target: Optional[FrontierTarget],
+        frontiers_remaining: int,
+        home_path: Optional[List[Tuple[float, float]]],
+        plan_grid: Optional[PlanningGrid],
+        frames_integrated: int,
+    ) -> ControlOutput:
+        event = ""
+        v_fwd_cms = 0.0
+        w_rad_s = 0.0
+
+        if self.nav_state in (NAV_IDLE, NAV_FINISHED):
+            self._apply_accel_and_limits(0.0, 0.0, emergency_brake=True)
+            return ControlOutput(0.0, 0.0, 0.0, self.nav_state, self.nav_info)
+
+        # 1. Úvodní 360° sken kolem CoR
+        if self.nav_state == NAV_INIT_SCAN:
+            if self._init_prev_yaw_rad is not None:
+                dyaw = abs(wrap_pi(pose.yaw_rad - self._init_prev_yaw_rad))
+                self._init_accum_yaw_rad += dyaw
+            self._init_prev_yaw_rad = pose.yaw_rad
+
+            if self._init_accum_yaw_rad >= math.radians(360.0) and frames_integrated >= 4:
+                self.nav_state = NAV_EXPLORING
+                self.nav_info = "Úvodní sken hotov, vybírám cíl"
+            else:
+                v_fwd_cms = 0.0
+                w_rad_s = math.radians(35.0)
+                deg_done = min(360.0, math.degrees(self._init_accum_yaw_rad))
+                self.nav_info = f"Úvodní 360° sken ({deg_done:.0f}°)"
+                v_fwd_cms, w_rad_s, em = self._apply_safety_guards(pose, v_fwd_cms, w_rad_s, obstacle_m)
+                l, r = self._diff_to_wheels(v_fwd_cms, w_rad_s)
+                l, r = self._apply_accel_and_limits(l, r, emergency_brake=em)
+                return ControlOutput(l, r, v_fwd_cms, self.nav_state, self.nav_info)
+
+        # 2. Nouzový únik ESCAPE (pokud byl přední koridor blokován > 5 s)
+        if self.nav_state == NAV_ESCAPE:
+            dt_esc = now - self._escape_start_ts
+            rear_free = True
+            if plan_grid is not None:
+                rx = pose.x_m - 0.55 * math.cos(pose.yaw_rad)
+                ry = pose.y_m - 0.55 * math.sin(pose.yaw_rad)
+                rear_free = plan_grid.is_cell_free_point(rx, ry)
+
+            if self._escape_phase == "BACK" and rear_free and dt_esc < 2.0:
+                moved = (
+                    math.hypot(pose.x_m - self._escape_start_xy[0], pose.y_m - self._escape_start_xy[1])
+                    if self._escape_start_xy
+                    else 0.0
+                )
+                if moved < 0.38:
+                    v_fwd_cms = -20.0
+                    w_rad_s = 0.0
+                else:
+                    self._escape_phase = "TURN"
+                    self._escape_start_ts = now
+            else:
+                if self._escape_phase == "BACK":
+                    self._escape_phase = "TURN"
+                    self._escape_start_ts = now
+                if now - self._escape_start_ts < 2.2:
+                    v_fwd_cms = 0.0
+                    w_rad_s = self._escape_turn_dir * math.radians(40.0)
+                else:
+                    self._blocked_since_ts = None
+                    self.nav_state = NAV_EXPLORING
+                    self.nav_info = "Únik dokončen"
+                    event = "FORCE_REPLAN"
+
+            l, r = self._diff_to_wheels(v_fwd_cms, w_rad_s)
+            l, r = self._apply_accel_and_limits(l, r)
+            return ControlOutput(l, r, v_fwd_cms, self.nav_state, self.nav_info, event)
+
+        # 3. Návrat domů (0, 0)
+        if self.nav_state == NAV_RETURNING_HOME:
+            home_dist = math.hypot(pose.x_m, pose.y_m)
+            if home_dist <= 0.45:
+                self.nav_state = NAV_FINISHED
+                self.nav_info = "Průzkum dokončen, robot je na startu"
+                l, r = self._apply_accel_and_limits(0.0, 0.0, emergency_brake=True)
+                return ControlOutput(l, r, 0.0, self.nav_state, self.nav_info, event="FINISHED")
+
+            path = home_path if (home_path and len(home_path) > 0) else [(0.0, 0.0)]
+            if obstacle_m > 0.0 and obstacle_m <= self.STOP_DISTANCE_M:
+                if self._blocked_since_ts is None:
+                    self._blocked_since_ts = now
+                elif now - self._blocked_since_ts > 5.0:
+                    self.nav_state = NAV_ESCAPE
+                    self._escape_phase = "BACK"
+                    self._escape_start_ts = now
+                    self._escape_start_xy = (pose.x_m, pose.y_m)
+                    self._escape_turn_dir = 1.0
+                    self.nav_info = "Únik při návratu domů"
+                else:
+                    # Natáčení směrem k domovu při zachování v = 0
+                    goal_yaw = math.atan2(-pose.y_m, -pose.x_m)
+                    err = wrap_pi(goal_yaw - pose.yaw_rad)
+                    w_rad_s = math.copysign(0.40, err) if abs(err) > 0.15 else 0.0
+                    self.nav_info = f"Překážka při návratu ({obstacle_m:.2f} m)"
+            else:
+                self._blocked_since_ts = None
+                v_fwd_cms, w_rad_s = self._follow_path_cmd(pose, path, home_dist, self.max_speed_cms * 0.85)
+                self.nav_info = f"Návrat na start ({home_dist:.1f} m)"
+
+            v_fwd_cms, w_rad_s, em = self._apply_safety_guards(pose, v_fwd_cms, w_rad_s, obstacle_m)
+            l, r = self._diff_to_wheels(v_fwd_cms, w_rad_s)
+            l, r = self._apply_accel_and_limits(l, r, emergency_brake=em)
+            return ControlOutput(l, r, v_fwd_cms, self.nav_state, self.nav_info, event)
+
+        # 4. Sken na pozorovacím bodě (BOUNDARY_SCAN)
+        if self.nav_state == NAV_BOUNDARY_SCAN:
+            if target is None or frontiers_remaining == 0:
+                self.nav_state = NAV_RETURNING_HOME
+                self.nav_info = "Žádné další frontiery -> návrat domů"
+                l, r = self._apply_accel_and_limits(0.0, 0.0)
+                return ControlOutput(l, r, 0.0, self.nav_state, self.nav_info)
+
+            # Změnil-li se cíl výrazně (frontier se už odkryl), jedeme dál
+            if self._dwell_target_xy is not None:
+                if math.hypot(target.frontier_x - self._dwell_target_xy[0], target.frontier_y - self._dwell_target_xy[1]) > 1.2:
+                    self._dwell_start_ts = None
+                    self.nav_state = NAV_EXPLORING
+                    l, r = self._apply_accel_and_limits(0.0, 0.0)
+                    return ControlOutput(l, r, 0.0, self.nav_state, "Nový frontier nalezen")
+
+            yaw_err = wrap_pi(target.viewpoint_yaw_rad - pose.yaw_rad)
+            if abs(yaw_err) > math.radians(15.0):
+                w_rad_s = math.copysign(min(0.60, max(0.28, abs(yaw_err) * 0.9)), yaw_err)
+                self.nav_info = "Natáčím senzor k frontieru"
+            else:
+                if self._dwell_start_ts is None:
+                    self._dwell_start_ts = now
+                elapsed = now - self._dwell_start_ts
+                self.nav_info = f"Skenuji hranici ({elapsed:.1f} s)"
+                if elapsed >= 1.3:
+                    # Pokud frontier po dotočení stále existuje, zařadíme oblast na blacklist
+                    self._dwell_start_ts = None
+                    self.nav_state = NAV_EXPLORING
+                    event = "BLACKLIST_TARGET"
+
+            l, r = self._diff_to_wheels(0.0, w_rad_s)
+            l, r = self._apply_accel_and_limits(l, r)
+            return ControlOutput(l, r, 0.0, self.nav_state, self.nav_info, event)
+
+        # 5. EXPLORING / AVOIDING
+        if target is None:
+            if frontiers_remaining == 0 and frames_integrated >= 4:
+                self.nav_state = NAV_RETURNING_HOME
+                self.nav_info = "Vše prozkoumáno, návrat domů"
+            else:
+                self.nav_state = NAV_EXPLORING
+                self.nav_info = "Čekám na naplánování dalšího frontieru"
+            l, r = self._apply_accel_and_limits(0.0, 0.0)
+            return ControlOutput(l, r, 0.0, self.nav_state, self.nav_info, event)
+
+        vp_dist = math.hypot(target.viewpoint_x - pose.x_m, target.viewpoint_y - pose.y_m)
+        if vp_dist <= 0.42:
+            self.nav_state = NAV_BOUNDARY_SCAN
+            self._dwell_start_ts = None
+            self._dwell_target_xy = (target.frontier_x, target.frontier_y)
+            self.nav_info = "Dosažen pozorovací bod"
+            l, r = self._apply_accel_and_limits(0.0, 0.0)
+            return ControlOutput(l, r, 0.0, self.nav_state, self.nav_info)
+
+        # Kontrola blokování vpřed
+        if obstacle_m > 0.0 and obstacle_m <= self.STOP_DISTANCE_M + 0.05:
+            if self._blocked_since_ts is None:
+                self._blocked_since_ts = now
+            self.nav_state = NAV_AVOIDING
+            self.nav_info = f"Překážka {obstacle_m:.2f} m, přeplánovávám"
+            event = "FORCE_REPLAN"
+            if now - self._blocked_since_ts > 5.0:
+                self.nav_state = NAV_ESCAPE
+                self._escape_phase = "BACK"
+                self._escape_start_ts = now
+                self._escape_start_xy = (pose.x_m, pose.y_m)
+                self._escape_turn_dir = 1.0 if (int(now) % 2 == 0) else -1.0
+                self.nav_info = "Spouštím únikový manévr ESCAPE"
+        else:
+            self._blocked_since_ts = None
+            self.nav_state = NAV_EXPLORING
+            path = target.path_xy if target.path_xy else [(target.viewpoint_x, target.viewpoint_y)]
+            v_fwd_cms, w_rad_s = self._follow_path_cmd(pose, path, vp_dist, self.max_speed_cms)
+            self.nav_info = (
+                f"Průzkum frontieru ({vp_dist:.1f} m, zbývá {frontiers_remaining} shluků)"
+            )
+
+        v_fwd_cms, w_rad_s, em = self._apply_safety_guards(pose, v_fwd_cms, w_rad_s, obstacle_m)
+        l, r = self._diff_to_wheels(v_fwd_cms, w_rad_s)
+        l, r = self._apply_accel_and_limits(l, r, emergency_brake=em)
+        return ControlOutput(l, r, v_fwd_cms, self.nav_state, self.nav_info, event)

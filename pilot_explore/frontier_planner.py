@@ -13,8 +13,8 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
-from scipy.ndimage import binary_dilation, label
 
 try:
     from .grid_map import PlanningGrid, STATE_FREE, STATE_ROUGH, STATE_UNKNOWN
@@ -101,8 +101,8 @@ class FrontierExplorer:
         unknown_in_limit = (st == STATE_UNKNOWN) & plan_grid.within_limit
 
         # 4-okolí UNKNOWN rozšíříme dilatací
-        kernel4 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
-        near_unknown = binary_dilation(unknown_in_limit, structure=kernel4)
+        kernel4 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.uint8)
+        near_unknown = cv2.dilate(unknown_in_limit.astype(np.uint8), kernel4) > 0
         coords2 = plan_grid.origin_x + (np.arange(plan_grid.size, dtype=np.float32) + 0.5) * plan_grid.res_m
         xx2, yy2 = np.meshgrid(coords2, coords2, indexing="ij")
         r2 = np.hypot(xx2, yy2)
@@ -120,11 +120,11 @@ class FrontierExplorer:
         if not np.any(frontier_mask):
             return []
 
-        labeled, num_labels = label(frontier_mask, structure=np.ones((3, 3), dtype=int))
+        num_comp, labeled = cv2.connectedComponents(frontier_mask.astype(np.uint8), connectivity=8)
         clusters: List[Tuple[np.ndarray, np.ndarray]] = []
         max_len_cells = max(6, int(round(3.0 / plan_grid.res_m)))
 
-        for cid in range(1, num_labels + 1):
+        for cid in range(1, num_comp):
             cx, cy = np.where(labeled == cid)
             if len(cx) < 3:
                 continue

@@ -17,7 +17,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from PIL import Image
-from scipy.ndimage import distance_transform_edt
 
 try:
     from .shm_reader import CellClass, K_CELL_SIZE_M, K_GRID_N, K_PATCH_SIZE_M
@@ -278,7 +277,12 @@ class TraversabilityGridMap:
         within_limit = np.hypot(xx2, yy2) <= self.radius_m
 
         obs_20 = (state_20 == STATE_OBSTACLE_3D) | (state_20 == STATE_TERRAIN_HAZARD)
-        dist_m = distance_transform_edt(~obs_20).astype(np.float32) * float(res2)
+        if np.any(obs_20):
+            dist_m = cv2.distanceTransform(
+                (~obs_20).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+            ).astype(np.float32) * float(res2)
+        else:
+            dist_m = np.full((n2, n2), 999.0, dtype=np.float32)
 
         known_trav = (state_20 == STATE_FREE) | (state_20 == STATE_ROUGH)
         cspace_free = known_trav & (dist_m > float(hard_radius_m)) & within_limit

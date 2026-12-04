@@ -96,6 +96,9 @@ mkdir -p /data/robot/pilot_maraton
 chown -R user:user /data/robot/pilot_maraton
 chmod -R 775 /data/robot/pilot_maraton
 
+mkdir -p /data/logs/pilot_explore /data/robot/pilot_explore /data/logs/mission_explore /data/robot/mission_explore
+chown -R user:user /data/logs/pilot_explore /data/robot/pilot_explore /data/logs/mission_explore /data/robot/mission_explore
+
 # installace
 chmod +x register_fastapi.sh unregister_fastapi.sh
 ./register_fastapi.sh
@@ -143,6 +146,10 @@ chmod +x pilot_maraton_register.sh pilot_maraton_unregister.sh
 ./pilot_maraton_register.sh
 systemctl status robot-pilot-maraton
 
+chmod +x pilot_explore_register.sh pilot_explore_unregister.sh
+./pilot_explore_register.sh
+systemctl status robot-pilot-explore
+
 chmod +x logger_register.sh logger_unregister.sh
 ./logger_register.sh
 systemctl status robot-logger
@@ -171,6 +178,10 @@ chmod +x mission_maraton_register.sh mission_maraton_unregister.sh
 ./mission_maraton_register.sh
 systemctl status robot-mission-maraton
 
+chmod +x mission_explore_register.sh mission_explore_unregister.sh
+./mission_explore_register.sh
+systemctl status robot-mission-explore
+
 # uninstallace
 ./unregister_fastapi.sh 
 ./unregister_zeroconf.sh 
@@ -187,6 +198,8 @@ systemctl status robot-mission-maraton
 ./maps_unregister.sh
 ./mission_robotour_unregister.sh
 ./mission_maraton_unregister.sh
+./pilot_explore_unregister.sh
+./mission_explore_unregister.sh
 
 # status
 systemctl status fastapi-server

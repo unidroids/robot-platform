@@ -56,6 +56,7 @@ Repozitář vznikl původně pro soutěž Robotour 2025, ale nyní slouží jako
 | **MISSION-ROBOTOUR** | 9031 | Robotour |
 | **MISSION-TULAK** | 9032 | Tulák po Krasu |
 | **MISSION-MARATON** | 9033 | Maraton |
+| **MISSION-EXPLORE** | 9034 | Autonomní průzkum okolí bez GNSS |
 | **— Mapy —** | | *Mapové služby* |
 | **MAPS**   | 9040 | Mapová služba - postavená nad vlastním mapovou strukturou |
 | **— Piloti —** | | *Navigační a rozhodovací služby* |
@@ -64,6 +65,7 @@ Repozitář vznikl původně pro soutěž Robotour 2025, ale nyní slouží jako
 | **PILOT-MANUAL** | 9103 | Manuální řízení robota gamepadem        |
 | **PILOT-ROBOTOUR** | 9104 | Řízení dle waypointů se zapojením kamery a LIDARu |
 | **PILOT-MARATON**  | 9105 | Řízení pro maraton s vyhýbáním překážkám a detekcí krajnic |
+| **PILOT-EXPLORE**  | 9106 | Autonomní průzkum a mapování terénu bez GNSS (`SHM` + `LOCAL_ODOM`) |
 | **— Vidění —** | | *Vizuální percepční služby* |
 | **VISION-QRCODE** | 9201 | Vyhledání QR Codu v kamerovém vstupu        |
 | **VISION-LINE** | 9202 | Future - Vyhledání čáry z kamerovém vstupu      |

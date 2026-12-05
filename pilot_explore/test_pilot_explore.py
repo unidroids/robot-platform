@@ -31,6 +31,8 @@ from pilot_explore.grid_map import (
 from pilot_explore.main import handle_client, parse_start_args
 from pilot_explore.motion_controller import (
     ExploreMotionController,
+    NAV_AVOIDING,
+    NAV_ESCAPE,
     NAV_EXPLORING,
     NAV_FINISHED,
     NAV_INIT_SCAN,
@@ -559,6 +561,68 @@ class TestPilotExploreRegressions(unittest.TestCase):
         self.assertEqual(out.nav_state, NAV_EXPLORING)
         self.assertAlmostEqual(out.left_cms + out.right_cms, 0.0, places=3)
         self.assertGreater(out.right_cms, out.left_cms)
+
+    def test_no_backing_up_in_escape_and_separate_turn_timer(self):
+        gmap = TraversabilityGridMap(radius_m=10.0, cell_size_m=0.10, pad_m=2.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+        plan = gmap.build_planning_grid(hard_radius_m=0.36)
+
+        ctrl = ExploreMotionController(radius_m=10.0, scan_on_start=False)
+        ctrl.start()
+        pose = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+
+        # _apply_safety_guards musí vždy zakázat zápornou dopřednou rychlost
+        v_safe, _, _ = ctrl._apply_safety_guards(pose, -20.0, 0.0, obstacle_m=2.0)
+        self.assertEqual(v_safe, 0.0)
+
+        # 1) Nejprve se robot otáčí k cíli vlevo (+Y) po dobu 4.8 s přes obs_m=0.25 -> pak se otočí ke zdi |yaw_err|<10°
+        side_tgt = FrontierTarget(
+            cluster_id=0, viewpoint_x=0.0, viewpoint_y=2.0, viewpoint_yaw_rad=math.pi / 2.0,
+            frontier_x=0.0, frontier_y=2.5, gain_cells=5, path_dist_m=2.0,
+            path_xy=[(0.0, 1.0), (0.0, 2.0)], is_boundary=False, score=1.0,
+        )
+        for step_i in range(48):  # 0.0..4.7 s
+            t = 10.0 + 0.1 * step_i
+            out_turn = ctrl.step(t, pose, obstacle_m=0.25, target=side_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+            self.assertEqual(out_turn.nav_state, NAV_EXPLORING)
+            self.assertGreaterEqual(0.5 * (out_turn.left_cms + out_turn.right_cms), -1e-6)
+
+        # Teď se srovná na přímý cíl v +X před zdí (obs_m=0.65): musí jít do NAV_AVOIDING, NE hned do ESCAPE!
+        fwd_tgt = FrontierTarget(
+            cluster_id=1, viewpoint_x=2.0, viewpoint_y=0.0, viewpoint_yaw_rad=0.0,
+            frontier_x=2.5, frontier_y=0.0, gain_cells=5, path_dist_m=2.0,
+            path_xy=[(1.0, 0.0), (2.0, 0.0)], is_boundary=False, score=1.0,
+        )
+        out_avoid = ctrl.step(14.8, pose, obstacle_m=0.65, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        self.assertEqual(out_avoid.nav_state, NAV_AVOIDING)
+        out_avoid2 = ctrl.step(15.2, pose, obstacle_m=0.65, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        self.assertEqual(out_avoid2.nav_state, NAV_AVOIDING)
+
+        # Po > 5.0 s v NAV_AVOIDING přejde do NAV_ESCAPE a celý únik smí JEN otáčet na místě (nikdy couvat)
+        out_enter = ctrl.step(19.9, pose, obstacle_m=0.65, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        self.assertEqual(out_enter.nav_state, NAV_ESCAPE)
+
+        saw_turn = False
+        exited = False
+        yaw_sim = 0.0
+        for step_i in range(1, 30):
+            t = 19.9 + 0.1 * step_i
+            p_esc = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=yaw_sim, valid=True, ts_mono=t)
+            out_esc = ctrl.step(t, p_esc, obstacle_m=0.65, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+            v_avg = 0.5 * (out_esc.left_cms + out_esc.right_cms)
+            self.assertGreaterEqual(v_avg, -1e-6, f"Zakázané couvání v ticku {step_i}: {out_esc}")
+            if out_esc.nav_state == NAV_ESCAPE:
+                if abs(out_esc.right_cms - out_esc.left_cms) > 5.0:
+                    saw_turn = True
+                w_sim = (out_esc.right_cms - out_esc.left_cms) / 53.0
+                yaw_sim = wrap_pi(yaw_sim + w_sim * 0.1)
+            else:
+                self.assertEqual(out_esc.nav_state, NAV_EXPLORING)
+                self.assertEqual(out_esc.event, "FORCE_REPLAN")
+                exited = True
+                break
+        self.assertTrue(saw_turn)
+        self.assertTrue(exited)
 
 
 if __name__ == "__main__":

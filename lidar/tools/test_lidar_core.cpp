@@ -340,6 +340,31 @@ void testSurfaceAnalyzer() {
     auto res8 = sa.finalizeFrame(calib);
     CHECK(res8.obstacle_cells > 5);
     CHECK(res8.hazard_cells == 0);
+
+    // 8. Roughness range gating (Proposal A): noisy ground points (+/-4.5 cm across sweeps)
+    //    within 2.0 m stay ROUGH/STEP_HAZARD, while beyond 2.0 m effectiveRoughnessM() is capped
+    //    to 0 and classified as SMOOTH.
+    sa.reset();
+    for (int sweep = 0; sweep < 4; ++sweep) {
+        const double z_val = (sweep % 2 == 0) ? 0.045 : -0.045;
+        LeveledSlice sl;
+        sl.point_num = 14;
+        for (uint32_t j = 0; j < sl.point_num; ++j) {
+            sl.slots[j].valid = true;
+            sl.slots[j].p_B_leveled = {1.05 + static_cast<double>(j) * 0.20, 0.05, z_val};
+        }
+        sa.ingestSlice(sl, false);
+    }
+    auto res9 = sa.finalizeFrame(calib);
+    (void)res9;
+    const int ix_near = sa.coordToIdx(1.45);
+    const int ix_far = sa.coordToIdx(3.25);
+    const int iy_mid = sa.coordToIdx(0.05);
+    CHECK(sa.cell(ix_near, iy_mid).cls == CellClass::ROUGH ||
+          sa.cell(ix_near, iy_mid).cls == CellClass::STEP_HAZARD);
+    CHECK(sa.effectiveRoughnessM(ix_near, iy_mid) > 0.035f);
+    CHECK(sa.cell(ix_far, iy_mid).cls == CellClass::SMOOTH);
+    CHECK(sa.effectiveRoughnessM(ix_far, iy_mid) == 0.0f);
 }
 
 void testAnchorBlockStore() {

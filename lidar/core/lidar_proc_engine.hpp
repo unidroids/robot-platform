@@ -435,7 +435,7 @@ public:
                         dst.surface.z_mm[idx] = static_cast<int16_t>(
                             std::clamp(std::llround(c.ground_mean_z * 1000.0), -32767LL, 32767LL));
                         dst.surface.roughness_mm[idx] = static_cast<uint8_t>(
-                            std::clamp(std::llround(c.roughnessM() * 1000.0), 0LL, 255LL));
+                            std::clamp(std::llround(surface_.effectiveRoughnessM(ix, iy) * 1000.0), 0LL, 255LL));
                     }
                 }
                 const std::size_t nb = std::min<std::size_t>(

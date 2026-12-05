@@ -32,7 +32,8 @@ struct SurfaceConfig {
     float patch_size_m       = 12.0f;
     float cell_size_m        = 0.10f;  // 120 x 120 cells = 14 400 cells
     float obs_confirm_hits   = 2.0f;   // >= 2 scans/hits to mark static obstacle
-    float corridor_half_y_m  = 0.40f;  // forward safety check half-width
+    float corridor_half_y_m  = 0.35f;  // forward safety check half-width (chassis ±30 cm + 5 cm margin)
+    float max_roughness_range_m = 2.0f;  // beyond 2.0 m grazing-angle noise invalidates roughnessM()
 };
 
 struct SurfaceCell {
@@ -388,7 +389,7 @@ public:
                     c.cls = CellClass::STEP_HAZARD;
                     ++res.hazard_cells;
                 } else if (c.ground_count >= 1.5f) {
-                    float r = c.roughnessM();
+                    float r = effectiveRoughnessM(ix, iy);
                     if (r > cfg_.max_roughness_m) {
                         c.cls = CellClass::STEP_HAZARD;
                         ++res.hazard_cells;
@@ -442,6 +443,13 @@ public:
     }
 
     const SurfaceCell& cell(int ix, int iy) const { return grid_[static_cast<std::size_t>(ix * kGridN + iy)]; }
+    float effectiveRoughnessM(int ix, int iy) const {
+        const double r_cell = std::hypot(cellCenterX(ix), cellCenterY(iy));
+        if (r_cell > static_cast<double>(cfg_.max_roughness_range_m)) {
+            return 0.0f;
+        }
+        return cell(ix, iy).roughnessM();
+    }
     double cellCenterX(int ix) const { return -0.5 * cfg_.patch_size_m + (static_cast<double>(ix) + 0.5) * cfg_.cell_size_m; }
     double cellCenterY(int iy) const { return -0.5 * cfg_.patch_size_m + (static_cast<double>(iy) + 0.5) * cfg_.cell_size_m; }
     int coordToIdx(double v) const {

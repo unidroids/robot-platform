@@ -147,13 +147,12 @@ class ExplorePilotService:
                 self._zmq_pub = None
 
     def set_oow_tcp_ok(self, ok: bool) -> None:
-        was_ok = self._oow_tcp_ok
         self._oow_tcp_ok = ok
         if not self.require_oow or not self.running:
             return
         if not ok and self.state == "RUNNING":
-            self.pause_service(source="OOW_TCP", info="Ztraceno OOW spojení")
-        elif ok and not was_ok and self.state == "PAUSED" and self.source == "OOW_TCP" and self._oow_zmq_ok:
+            self.pause_service(source="OOW_LOST", info="Ztraceno OOW spojení")
+        elif ok and self.state == "PAUSED" and self.source == "OOW_LOST" and self._oow_zmq_ok:
             self.resume_service(source="OOW_TCP", info="OOW spojení obnoveno")
 
     def start_service(self, config: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
@@ -365,7 +364,8 @@ class ExplorePilotService:
     def _effective_obstacle_m(self, now: float) -> float:
         vals = []
         if self._last_lidar_dist_ts > 0.0 and (now - self._last_lidar_dist_ts) <= 1.0 and self._lidar_distance_m >= 0.0:
-            vals.append(self._lidar_distance_m)
+            # DISTANCE je od optického středu L2; přední nárazník je o MASK_FRONT_X (0.23 m) před L2
+            vals.append(max(0.0, self._lidar_distance_m - 0.23))
         if self._last_surface_ts > 0.0 and (now - self._last_surface_ts) <= 1.0 and self._surface_corridor_m >= 0.0:
             vals.append(self._surface_corridor_m)
         return min(vals) if vals else -1.0
@@ -445,7 +445,7 @@ class ExplorePilotService:
             return
         if up == "PAUSE":
             if self.state == "RUNNING":
-                self.pause_service(source="OOW_ZMQ", info="Pozastaveno příkazem OOW PAUSE")
+                self.pause_service(source="OOW_PAUSE", info="Pozastaveno příkazem OOW PAUSE")
             return
         if up == "RESUME":
             self._oow_zmq_ok = True
@@ -458,10 +458,10 @@ class ExplorePilotService:
         if up == "OFF":
             self._oow_zmq_ok = False
             if self.state == "RUNNING":
-                self.pause_service(source="OOW_ZMQ", info="OOW dohled odpojen (timeout BLE)")
+                self.pause_service(source="OOW_LOST", info="OOW dohled odpojen (timeout BLE)")
         elif up == "ON":
             self._oow_zmq_ok = True
-            if self.state == "PAUSED" and self.source == "OOW_ZMQ" and self._oow_tcp_ok:
+            if self.state == "PAUSED" and self.source == "OOW_LOST" and self._oow_tcp_ok:
                 self.resume_service(source="OOW_ZMQ", info="OOW dohled obnoven")
 
     def _planning_loop(self) -> None:

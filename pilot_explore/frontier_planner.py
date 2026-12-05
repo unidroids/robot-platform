@@ -122,20 +122,20 @@ class FrontierExplorer:
 
         num_comp, labeled = cv2.connectedComponents(frontier_mask.astype(np.uint8), connectivity=8)
         clusters: List[Tuple[np.ndarray, np.ndarray]] = []
-        max_len_cells = max(6, int(round(3.0 / plan_grid.res_m)))
+        max_len_cells = max(6, int(round(2.4 / plan_grid.res_m)))
 
         for cid in range(1, num_comp):
             cx, cy = np.where(labeled == cid)
             if len(cx) < 3:
                 continue
-            # Případné dělení dlouhých shluků (> 3 m) podél hlavní osy
+            # Případné dělení dlouhých shluků (> 2.4 m) podél hlavní osy
             span = max(int(cx.max() - cx.min()), int(cy.max() - cy.min())) * plan_grid.res_m
-            if span > 3.0 and len(cx) >= max_len_cells:
+            if span > 2.4 and len(cx) >= max_len_cells:
                 pts = np.stack([cx.astype(np.float32), cy.astype(np.float32)], axis=1)
                 centered = pts - pts.mean(axis=0, keepdims=True)
                 _, _, vt = np.linalg.svd(centered, full_matrices=False)
                 proj = centered @ vt[0]
-                n_chunks = max(2, int(math.ceil(span / 2.5)))
+                n_chunks = max(2, int(math.ceil(span / 2.0)))
                 bins = np.linspace(proj.min() - 1e-4, proj.max() + 1e-4, n_chunks + 1)
                 for bi in range(n_chunks):
                     sel = (proj >= bins[bi]) & (proj < bins[bi + 1])
@@ -314,6 +314,7 @@ class FrontierExplorer:
         base_angle = math.atan2(uy, ux)
         near_idx = int(np.argmin([(wx - fx) ** 2 + (wy - fy) ** 2 for wx, wy in zip(fxs, fys)]))
         near_fx, near_fy = fxs[near_idx], fys[near_idx]
+        anchor_x, anchor_y = near_fx, near_fy
 
         def search_pass(
             distances: Tuple[float, ...],
@@ -326,8 +327,8 @@ class FrontierExplorer:
             for d_view in distances:
                 for ang_off_deg in angles_deg:
                     ang = base_angle + math.radians(ang_off_deg)
-                    cand_x = fx - d_view * math.cos(ang)
-                    cand_y = fy - d_view * math.sin(ang)
+                    cand_x = anchor_x - d_view * math.cos(ang)
+                    cand_y = anchor_y - d_view * math.sin(ang)
                     if math.hypot(cand_x, cand_y) > self.radius_m - 0.35:
                         continue
                     vix, viy = plan_grid.world_to_idx(cand_x, cand_y)
@@ -344,28 +345,32 @@ class FrontierExplorer:
                         continue
                     if wd < best_dist:
                         best_dist = wd
-                        vyaw = math.atan2(fy - cand_y, fx - cand_x)
                         vx_w, vy_w = plan_grid.idx_to_world(vix, viy)
-                        best_cand = (vix, viy, vx_w, vy_w, vyaw, fx, fy, has_boundary)
+                        vyaw = (
+                            math.atan2(anchor_y - vy_w, anchor_x - vx_w)
+                            if math.hypot(anchor_x - vx_w, anchor_y - vy_w) > 0.1
+                            else base_angle
+                        )
+                        best_cand = (vix, viy, vx_w, vy_w, vyaw, anchor_x, anchor_y, has_boundary)
                 if best_cand is not None:
                     break
             return best_cand
 
         cand = search_pass(
-            distances=(2.0, 1.5, 2.6, 1.0, 0.4),
+            distances=(1.0, 0.7, 1.35, 0.4, 1.7),
             angles_deg=(0.0, -25.0, 25.0, -55.0, 55.0, 180.0),
             min_clearance_m=self.viewpoint_clearance_m,
-            los_targets=((fx, fy),),
+            los_targets=((anchor_x, anchor_y),),
         )
         if cand is not None:
             return cand
 
         # Záložní průchod pro úzké místnosti / dveře: uvolníme clearance k C-space hranici a povolíme šikmé úhly
         return search_pass(
-            distances=(1.6, 1.1, 0.7, 0.4, 2.2),
+            distances=(0.7, 0.4, 1.1, 1.5, 1.8),
             angles_deg=(0.0, -25.0, 25.0, -55.0, 55.0, -90.0, 90.0, -135.0, 135.0, 180.0),
             min_clearance_m=min(self.viewpoint_clearance_m, 0.38),
-            los_targets=((fx, fy), (near_fx, near_fy)),
+            los_targets=((anchor_x, anchor_y), (fx, fy)),
         )
 
     def select_next_target(

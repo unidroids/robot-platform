@@ -42,9 +42,9 @@ class ControlOutput:
 
 
 class ExploreMotionController:
-    STOP_DISTANCE_M = 0.70
-    SLOW_DISTANCE_M = 1.60
-    AVOID_DISTANCE_M = 1.15
+    STOP_DISTANCE_M = 0.35
+    SLOW_DISTANCE_M = 1.10
+    AVOID_DISTANCE_M = 0.70
     INPLACE_TURN_RAD = math.radians(52.0)
 
     def __init__(
@@ -228,12 +228,12 @@ class ExploreMotionController:
         w_rad_s: float,
         obstacle_m: float,
     ) -> Tuple[float, float, bool]:
-        """Zákaz couvání + tvrdý nárazník 70 cm + kruhový geozámek R_limit."""
+        """Zákaz couvání + tvrdý nárazník 35 cm před přídí + kruhový geozámek R_limit."""
         emergency = False
         # 0. Zákaz couvání (zadní poloosa nemá 3D pokrytí LiDARu)
         if v_fwd_cms < 0.0:
             v_fwd_cms = 0.0
-        # 1. Tvrdý nárazník 70 cm
+        # 1. Tvrdý nárazník 35 cm před předním nárazníkem
         if obstacle_m > 0.0 and obstacle_m <= self.STOP_DISTANCE_M and v_fwd_cms > 0.0:
             v_fwd_cms = 0.0
             emergency = True

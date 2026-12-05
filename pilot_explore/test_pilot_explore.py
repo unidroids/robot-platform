@@ -24,6 +24,7 @@ from pilot_explore.frontier_planner import FrontierExplorer, FrontierTarget
 from pilot_explore.grid_map import (
     STATE_FREE,
     STATE_OBSTACLE_3D,
+    STATE_ROUGH,
     STATE_TERRAIN_HAZARD,
     STATE_UNKNOWN,
     TraversabilityGridMap,
@@ -235,6 +236,76 @@ class TestTraversabilityGridMap(unittest.TestCase):
         self.assertGreaterEqual(poly["polygon_count"], 1)
         self.assertEqual(poly["dominant_cause"], "OBSTACLE_3D")
 
+    def test_ground_and_roughness_range_limits_and_near_priority(self):
+        gmap = TraversabilityGridMap(radius_m=8.0, cell_size_m=0.10, pad_m=2.0)
+
+        def make_patch():
+            return (
+                np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8),
+                np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8),
+            )
+
+        # 1) Ground at r=3.2 m stays UNKNOWN (> max_ground_range_m=2.5),
+        #    while OBSTACLE at r=4.2 m becomes STATE_OBSTACLE_3D.
+        #    ROUGH at r=2.3 m (between 2.0 and 2.5 m) becomes STATE_FREE; at r=1.4 m becomes STATE_ROUGH.
+        cls_grid, rough_mm = make_patch()
+        ix_obs, iy0 = 60 + 42, 60      # x = +4.25 m, y = +0.05 m
+        ix_far_g = 60 + 32             # x = +3.25 m
+        ix_mid_r = 60 + 23             # x = +2.35 m
+        ix_near_r = 60 + 14            # x = +1.45 m
+        cls_grid[ix_obs, iy0] = CellClass.OBSTACLE
+        cls_grid[ix_far_g, iy0] = CellClass.SMOOTH
+        cls_grid[ix_mid_r, iy0] = CellClass.ROUGH
+        rough_mm[ix_mid_r, iy0] = 50
+        cls_grid[ix_near_r, iy0] = CellClass.ROUGH
+        rough_mm[ix_near_r, iy0] = 50
+
+        gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid, roughness_mm=rough_mm)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(4.25, 0.05)]), STATE_OBSTACLE_3D)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(3.25, 0.05)]), STATE_UNKNOWN)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(2.35, 0.05)]), STATE_FREE)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(1.45, 0.05)]), STATE_ROUGH)
+
+        # 2) Close SMOOTH at (1.05, 0.05) from (0, 0) [r=1.05 m] -> later far ROUGH from (-0.8, 0) [r=1.85 m] must NOT overwrite!
+        cls_a, rough_a = make_patch()
+        cls_a[60 + 10, iy0] = CellClass.SMOOTH
+        rough_a[60 + 10, iy0] = 6
+        gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_a, roughness_mm=rough_a)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(1.05, 0.05)]), STATE_FREE)
+
+        cls_b, rough_b = make_patch()
+        cls_b[60 + 18, iy0] = CellClass.ROUGH
+        rough_b[60 + 18, iy0] = 55
+        gmap.integrate_surface_patch(-0.8, 0.0, 0.0, cls_b, roughness_mm=rough_b)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(1.05, 0.05)]), STATE_FREE)
+
+        # 3) Reverse: far ROUGH at (1.85, 0.05) from (0, 0) [r=1.85 m] -> closer SMOOTH from (0.8, 0) [r=1.05 m] DOES overwrite!
+        cls_c, rough_c = make_patch()
+        cls_c[60 + 18, iy0] = CellClass.ROUGH
+        rough_c[60 + 18, iy0] = 55
+        gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_c, roughness_mm=rough_c)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(1.85, 0.05)]), STATE_ROUGH)
+
+        cls_d, rough_d = make_patch()
+        cls_d[60 + 10, iy0] = CellClass.SMOOTH
+        rough_d[60 + 10, iy0] = 6
+        gmap.integrate_surface_patch(0.8, 0.0, 0.0, cls_d, roughness_mm=rough_d)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(1.85, 0.05)]), STATE_FREE)
+
+        # 4) Pro kruhovou potvrzenou podlahu r <= 2.5 m musí frontier_planner zvolit viewpoint vpřed (> 0.8 m), ne u (0, 0)
+        gmap_disk = TraversabilityGridMap(radius_m=8.0, cell_size_m=0.10, pad_m=2.0)
+        cls_disk = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        lx = -6.0 + (np.arange(K_GRID_N, dtype=np.float32) + 0.5) * 0.10
+        gxx, gyy = np.meshgrid(lx, lx, indexing="ij")
+        cls_disk[np.hypot(gxx, gyy) <= 2.45] = CellClass.SMOOTH
+        for _ in range(3):
+            gmap_disk.integrate_surface_patch(0.0, 0.0, 0.0, cls_disk)
+        plan_disk = gmap_disk.build_planning_grid(hard_radius_m=0.38)
+        tgt_disk, cnt_disk = FrontierExplorer(radius_m=8.0).select_next_target(plan_disk, 0.0, 0.0, 0.0, now=0.0)
+        self.assertIsNotNone(tgt_disk)
+        self.assertGreater(cnt_disk, 0)
+        self.assertGreater(math.hypot(tgt_disk.viewpoint_x, tgt_disk.viewpoint_y), 0.8)
+
 
 class TestMotionController(unittest.TestCase):
     def test_flu_steering_signs_bumper_and_geofence(self):
@@ -247,8 +318,13 @@ class TestMotionController(unittest.TestCase):
         l, r = ctrl._diff_to_wheels(v, w)
         self.assertGreater(r, l)
 
-        # Tvrdý nárazník <= 0.70 m vynuluje dopřednou rychlost
-        v_safe, _, em = ctrl._apply_safety_guards(pose, 80.0, 0.0, obstacle_m=0.65)
+        # Tvrdý nárazník <= 0.35 m vynuluje dopřednou rychlost; v pásmu zpomalení (0.65 m) plynule přibrzdí
+        v_slow, _, em_slow = ctrl._apply_safety_guards(pose, 80.0, 0.0, obstacle_m=0.65)
+        self.assertGreater(v_slow, 0.0)
+        self.assertLess(v_slow, 80.0)
+        self.assertFalse(em_slow)
+
+        v_safe, _, em = ctrl._apply_safety_guards(pose, 80.0, 0.0, obstacle_m=0.30)
         self.assertEqual(v_safe, 0.0)
         self.assertTrue(em)
 
@@ -441,20 +517,34 @@ class TestPilotExploreRegressions(unittest.TestCase):
             svc.set_oow_tcp_ok(True)
             self.assertEqual(svc.state, "RUNNING")
 
-            # CMD PAUSE pozastaví bez otrávení _oow_zmq_ok; CMD RESUME obnoví
+            # Explicitní CMD PAUSE (OOW_PAUSE) pozastaví bez otrávení _oow_zmq_ok a nesmí se samo obnovit přes STATUS ON / TCP
             svc._handle_oow_zmq("PAUSE", topic="CMD")
             self.assertEqual(svc.state, "PAUSED")
+            self.assertEqual(svc.source, "OOW_PAUSE")
             self.assertTrue(svc._oow_zmq_ok)
+            svc._handle_oow_zmq("ON", topic="STATUS")
+            self.assertEqual(svc.state, "PAUSED")
             svc._handle_oow_zmq("RESUME", topic="CMD")
             self.assertEqual(svc.state, "RUNNING")
 
-            # STATUS OFF pozastaví s _oow_zmq_ok=False; STATUS ON automaticky obnoví
+            # Souběh výpadku BLE: STATUS OFF -> TCP False -> přijde STATUS ON před TCP True -> až TCP True obnoví
             svc._handle_oow_zmq("OFF", topic="STATUS")
             self.assertEqual(svc.state, "PAUSED")
+            self.assertEqual(svc.source, "OOW_LOST")
             self.assertFalse(svc._oow_zmq_ok)
+            svc.set_oow_tcp_ok(False)
+            self.assertEqual(svc.state, "PAUSED")
+            svc._handle_oow_zmq("ON", topic="STATUS")
+            self.assertEqual(svc.state, "PAUSED")
+            self.assertTrue(svc._oow_zmq_ok)
+            svc.set_oow_tcp_ok(True)
+            self.assertEqual(svc.state, "RUNNING")
+
+            # Opačné pořadí: ZMQ OFF + ON při udržení TCP ON
+            svc._handle_oow_zmq("OFF", topic="STATUS")
+            self.assertEqual(svc.state, "PAUSED")
             svc._handle_oow_zmq("ON", topic="STATUS")
             self.assertEqual(svc.state, "RUNNING")
-            self.assertTrue(svc._oow_zmq_ok)
 
             # CMD STOP zastaví z RUNNING i z PAUSED na STOPPED
             svc._handle_oow_zmq("STOP", topic="CMD")
@@ -469,9 +559,14 @@ class TestPilotExploreRegressions(unittest.TestCase):
             svc._handle_oow_zmq("STOP", topic="CMD")
             self.assertEqual(svc.state, "STOPPED")
 
-            # DISTANCE v cm -> m (25.0 cm == 0.25 m, ne 25.0 m)
+            # DISTANCE v cm -> m a převod na vůli před předním nárazníkem (-0.23 m)
             self.assertAlmostEqual(svc._distance_cm_to_m(25.0), 0.25, places=4)
             self.assertAlmostEqual(svc._distance_cm_to_m(70.5), 0.705, places=4)
+            now = time.monotonic()
+            svc._lidar_distance_m = 0.73
+            svc._last_lidar_dist_ts = now
+            svc._last_surface_ts = -1.0
+            self.assertAlmostEqual(svc._effective_obstacle_m(now), 0.50, places=4)
         finally:
             svc.shutdown()
 
@@ -540,7 +635,7 @@ class TestPilotExploreRegressions(unittest.TestCase):
         self.assertIsNotNone(tgt)
         self.assertGreaterEqual(reachable_cnt, 1)
 
-        # Robot stojí čelem ke zdi (obstacle_m=0.45), ale trasa vede vlevo (+Y): musí se bezpečně otáčet na místě
+        # Robot stojí čelem ke zdi (obstacle_m=0.30), ale trasa vede vlevo (+Y): musí se bezpečně otáčet na místě
         ctrl = ExploreMotionController(radius_m=10.0, scan_on_start=False)
         ctrl.start()
         pose = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
@@ -557,7 +652,7 @@ class TestPilotExploreRegressions(unittest.TestCase):
             is_boundary=False,
             score=1.0,
         )
-        out = ctrl.step(1.0, pose, obstacle_m=0.45, target=side_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        out = ctrl.step(1.0, pose, obstacle_m=0.30, target=side_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
         self.assertEqual(out.nav_state, NAV_EXPLORING)
         self.assertAlmostEqual(out.left_cms + out.right_cms, 0.0, places=3)
         self.assertGreater(out.right_cms, out.left_cms)
@@ -587,19 +682,19 @@ class TestPilotExploreRegressions(unittest.TestCase):
             self.assertEqual(out_turn.nav_state, NAV_EXPLORING)
             self.assertGreaterEqual(0.5 * (out_turn.left_cms + out_turn.right_cms), -1e-6)
 
-        # Teď se srovná na přímý cíl v +X před zdí (obs_m=0.65): musí jít do NAV_AVOIDING, NE hned do ESCAPE!
+        # Teď se srovná na přímý cíl v +X před zdí (obs_m=0.35): musí jít do NAV_AVOIDING, NE hned do ESCAPE!
         fwd_tgt = FrontierTarget(
             cluster_id=1, viewpoint_x=2.0, viewpoint_y=0.0, viewpoint_yaw_rad=0.0,
             frontier_x=2.5, frontier_y=0.0, gain_cells=5, path_dist_m=2.0,
             path_xy=[(1.0, 0.0), (2.0, 0.0)], is_boundary=False, score=1.0,
         )
-        out_avoid = ctrl.step(14.8, pose, obstacle_m=0.65, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        out_avoid = ctrl.step(14.8, pose, obstacle_m=0.35, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
         self.assertEqual(out_avoid.nav_state, NAV_AVOIDING)
-        out_avoid2 = ctrl.step(15.2, pose, obstacle_m=0.65, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        out_avoid2 = ctrl.step(15.2, pose, obstacle_m=0.35, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
         self.assertEqual(out_avoid2.nav_state, NAV_AVOIDING)
 
         # Po > 5.0 s v NAV_AVOIDING přejde do NAV_ESCAPE a celý únik smí JEN otáčet na místě (nikdy couvat)
-        out_enter = ctrl.step(19.9, pose, obstacle_m=0.65, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        out_enter = ctrl.step(19.9, pose, obstacle_m=0.35, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
         self.assertEqual(out_enter.nav_state, NAV_ESCAPE)
 
         saw_turn = False
@@ -608,7 +703,7 @@ class TestPilotExploreRegressions(unittest.TestCase):
         for step_i in range(1, 30):
             t = 19.9 + 0.1 * step_i
             p_esc = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=yaw_sim, valid=True, ts_mono=t)
-            out_esc = ctrl.step(t, p_esc, obstacle_m=0.65, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+            out_esc = ctrl.step(t, p_esc, obstacle_m=0.35, target=fwd_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
             v_avg = 0.5 * (out_esc.left_cms + out_esc.right_cms)
             self.assertGreaterEqual(v_avg, -1e-6, f"Zakázané couvání v ticku {step_i}: {out_esc}")
             if out_esc.nav_state == NAV_ESCAPE:

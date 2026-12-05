@@ -92,6 +92,7 @@ class TraversabilityGridMap:
         self.log_odds_trav = np.zeros((self.N, self.N), dtype=np.float32)
         self.cell_state = np.zeros((self.N, self.N), dtype=np.uint8)
         self.roughness_cost = np.zeros((self.N, self.N), dtype=np.uint8)
+        self.roughness_min_range_m = np.full((self.N, self.N), np.inf, dtype=np.float32)
 
         # Předpočítaná maska kruhového limitu
         coords = self.origin_x + (np.arange(self.N, dtype=np.float32) + 0.5) * self.cell_size_m
@@ -132,10 +133,14 @@ class TraversabilityGridMap:
         sub_state = self.cell_state[x_lo:x_hi, y_lo:y_hi]
         sub_lt = self.log_odds_trav[x_lo:x_hi, y_lo:y_hi]
         sub_l3 = self.log_odds_3d[x_lo:x_hi, y_lo:y_hi]
+        sub_rc = self.roughness_cost[x_lo:x_hi, y_lo:y_hi]
+        sub_rr = self.roughness_min_range_m[x_lo:x_hi, y_lo:y_hi]
         apply_m = mask & (sub_state != STATE_OUTSIDE_LIMIT)
         sub_lt[apply_m] = np.maximum(-4.0, sub_lt[apply_m] - 1.5)
         sub_l3[apply_m] = np.maximum(-4.0, sub_l3[apply_m] - 1.5)
         sub_state[apply_m] = STATE_FREE
+        sub_rc[apply_m] = 0
+        sub_rr[apply_m] = 0.0
 
     def integrate_surface_patch(
         self,
@@ -144,7 +149,8 @@ class TraversabilityGridMap:
         pose_yaw_rad: float,
         cls_grid: np.ndarray,
         roughness_mm: Optional[np.ndarray] = None,
-        max_ground_range_m: float = 5.8,
+        max_ground_range_m: float = 2.5,
+        max_roughness_range_m: float = 2.0,
     ) -> None:
         """
         Vektorově promítne 120×120 neinflovaný lokální `SurfacePatch` do globální 10cm mapy.
@@ -164,6 +170,7 @@ class TraversabilityGridMap:
 
         lx = self._patch_lx[mask]
         ly = self._patch_ly[mask]
+        lr = self._patch_lr[mask]
         cvals = cls_arr[mask]
         rvals = roughness_mm[mask] if roughness_mm is not None else None
 
@@ -180,6 +187,7 @@ class TraversabilityGridMap:
 
         gx = gx[in_grid]
         gy = gy[in_grid]
+        lr = lr[in_grid]
         cvals = cvals[in_grid]
         if rvals is not None:
             rvals = rvals[in_grid]
@@ -201,13 +209,34 @@ class TraversabilityGridMap:
             ufx, ufy = u_free // self.N, u_free % self.N
             self.log_odds_trav[ufx, ufy] = np.clip(self.log_odds_trav[ufx, ufy] - 0.45, -4.0, 4.0)
             self.log_odds_3d[ufx, ufy] = np.clip(self.log_odds_3d[ufx, ufy] - 0.25, -4.0, 4.0)
+
+            fx = gx[m_free]
+            fy = gy[m_free]
+            flr = lr[m_free]
+            fc = cvals[m_free]
+            order = np.argsort(-flr, kind="mergesort")
+            fx_ord = fx[order]
+            fy_ord = fy[order]
+            flr_ord = flr[order]
+            fc_ord = fc[order]
             if rvals is not None:
-                rcost = np.clip((rvals[m_free].astype(np.int32) * 40) // 70, 0, 50).astype(np.uint8)
-                self.roughness_cost[gx[m_free], gy[m_free]] = rcost
+                rcost = np.clip((rvals[m_free][order].astype(np.int32) * 40) // 70, 0, 50).astype(np.uint8)
+                rcost = np.where(fc_ord == CellClass.ROUGH, np.maximum(rcost, 25), rcost)
             else:
-                rough_m = cvals[m_free] == CellClass.ROUGH
-                self.roughness_cost[gx[m_free][rough_m], gy[m_free][rough_m]] = 35
-            self._reclassify_cells(ufx, ufy, mark_rough_hint=(cvals == CellClass.ROUGH), gx_all=gx, gy_all=gy)
+                rcost = np.where(fc_ord == CellClass.ROUGH, 35, 0).astype(np.uint8)
+
+            close_m = (flr_ord <= max_roughness_range_m) & (
+                flr_ord <= self.roughness_min_range_m[fx_ord, fy_ord] + 0.15
+            )
+            if np.any(close_m):
+                cfx = fx_ord[close_m]
+                cfy = fy_ord[close_m]
+                self.roughness_cost[cfx, cfy] = rcost[close_m]
+                self.roughness_min_range_m[cfx, cfy] = np.minimum(
+                    self.roughness_min_range_m[cfx, cfy], flr_ord[close_m]
+                )
+
+            self._reclassify_cells(ufx, ufy)
 
         if np.any(m_haz):
             u_haz = np.unique(flat_idx[m_haz])

@@ -30,6 +30,15 @@ struct RobotLidarCalibration {
     double mask_z_min_m = -0.20;
     double mask_z_max_m =  1.40;
 
+    // Upper protective roll-bar arching in front of/above the LiDAR (frame B [m]).
+    // Keeps lower obstacle detection (z < 1.05 m) intact right up to mask_x_max_m (0.60 m).
+    bool   upper_mask_enabled = true;
+    double upper_mask_x_max_m =  0.88;  // +0.51 m ahead of L2 in frame C (measured bar <= 0.84 m)
+    double upper_mask_y_min_m = -0.22;
+    double upper_mask_y_max_m =  0.22;
+    double upper_mask_z_min_m =  1.05;
+    double upper_mask_z_max_m =  1.42;
+
     bool has_imu_q_ref = false;
     Quatd imu_q_ref{};
 
@@ -41,9 +50,16 @@ struct RobotLidarCalibration {
     }
 
     bool isInSelfMask(const Vec3d& p_B) const {
-        return p_B.x >= mask_x_min_m && p_B.x <= mask_x_max_m &&
-               p_B.y >= mask_y_min_m && p_B.y <= mask_y_max_m &&
-               p_B.z >= mask_z_min_m && p_B.z <= mask_z_max_m;
+        const bool in_chassis = p_B.x >= mask_x_min_m && p_B.x <= mask_x_max_m &&
+                                p_B.y >= mask_y_min_m && p_B.y <= mask_y_max_m &&
+                                p_B.z >= mask_z_min_m && p_B.z <= mask_z_max_m;
+        if (in_chassis) return true;
+        if (upper_mask_enabled) {
+            return p_B.x >= mask_x_min_m && p_B.x <= upper_mask_x_max_m &&
+                   p_B.y >= upper_mask_y_min_m && p_B.y <= upper_mask_y_max_m &&
+                   p_B.z >= upper_mask_z_min_m && p_B.z <= upper_mask_z_max_m;
+        }
+        return false;
     }
 };
 
@@ -68,6 +84,8 @@ inline bool loadRobotCalibration(const std::string& path,
     bool have_c_mask_front = false, have_c_mask_xmin = false;
     double c_mask_front = 0.23, c_mask_xmin = -0.70;
     double c_mask_ymin = -0.35, c_mask_ymax = 0.35;
+    bool have_upper_front = false;
+    double c_upper_front = 0.51;
 
     std::string line;
     while (std::getline(ifs, line)) {
@@ -93,6 +111,16 @@ inline bool loadRobotCalibration(const std::string& path,
             iss >> c_mask_ymin;
         } else if (key == "MASK_Y_MAX") {
             iss >> c_mask_ymax;
+        } else if (key == "UPPER_MASK_FRONT_X") {
+            if (iss >> c_upper_front) have_upper_front = true;
+        } else if (key == "UPPER_MASK_Y_MIN") {
+            iss >> out.upper_mask_y_min_m;
+        } else if (key == "UPPER_MASK_Y_MAX") {
+            iss >> out.upper_mask_y_max_m;
+        } else if (key == "UPPER_MASK_Z_MIN") {
+            iss >> out.upper_mask_z_min_m;
+        } else if (key == "UPPER_MASK_Z_MAX") {
+            iss >> out.upper_mask_z_max_m;
         } else if (key == "IMU_Q_REF") {
             double qw, qx, qy, qz;
             if (iss >> qw >> qx >> qy >> qz) {
@@ -113,9 +141,11 @@ inline bool loadRobotCalibration(const std::string& path,
     if (is_v1) {
         if (have_c_mask_front) out.mask_x_max_m = c_mask_front + out.lidar_offset_x_m;
         if (have_c_mask_xmin)  out.mask_x_min_m = c_mask_xmin  + out.lidar_offset_x_m;
+        if (have_upper_front)  out.upper_mask_x_max_m = c_upper_front + out.lidar_offset_x_m;
     } else {
         if (have_c_mask_front) out.mask_x_max_m = c_mask_front;
         if (have_c_mask_xmin)  out.mask_x_min_m = c_mask_xmin;
+        if (have_upper_front)  out.upper_mask_x_max_m = c_upper_front;
     }
     out.mask_y_min_m = c_mask_ymin;
     out.mask_y_max_m = c_mask_ymax;

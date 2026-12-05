@@ -99,6 +99,12 @@ void testCalibration() {
     CHECK(calib.isInSelfMask({0.10, 0.0, 0.80}));
     CHECK(!calib.isInSelfMask({0.10, 0.0, 2.00}));
     CHECK(!calib.isInSelfMask({1.20, 0.0, 0.50}));
+
+    // Protective front roll-bar above 1.05 m (x in [0.60, 0.88]) must be masked,
+    // while real obstacles below it or ceiling above 1.42 m must NOT be masked.
+    CHECK(calib.isInSelfMask({0.72, 0.04, 1.22}));
+    CHECK(!calib.isInSelfMask({0.72, 0.04, 0.60}));
+    CHECK(!calib.isInSelfMask({0.72, 0.04, 1.60}));
     fs::remove(tmp);
 }
 
@@ -581,6 +587,52 @@ void testShmRingsAndProcEngine() {
     std::cout << "  End-to-end ProcEngine: emitted=" << emitted_scans
               << ", points=" << read_slot->point_num
               << ", t_offset_ns[0]=" << read_slot->points[0].t_offset_ns << "\n";
+
+    // Gap-reset regression: after a >1.5 s timestamp gap (stale UDP leftover -> L2 spin-up),
+    // LidarProcEngine must flush stale sweep/surface state and NOT emit on the first post-gap slice.
+    L2PointPacket gap_pkt{};
+    std::memset(&gap_pkt, 0, sizeof(gap_pkt));
+    gap_pkt.data.info.seq = 900u;
+    gap_pkt.data.param.range_scale = 0.001f;
+    gap_pkt.data.scan_period = 0.005f;
+    gap_pkt.data.range_min = 0.3f;
+    gap_pkt.data.range_max = 30.0f;
+    gap_pkt.data.angle_min = -0.35f;
+    gap_pkt.data.angle_increment = 0.008f;
+    gap_pkt.data.time_increment = 0.005f / 120.0f;
+    gap_pkt.data.com_horizontal_angle_start = 0.0f;
+    gap_pkt.data.com_horizontal_angle_step = 0.02f;
+    gap_pkt.data.point_num = 120u;
+    for (uint32_t j = 0; j < 120u; ++j) {
+        gap_pkt.data.ranges[j] = 2500u;
+        gap_pkt.data.intensities[j] = 50u;
+    }
+    uint64_t rseq_stale = raw_writer.writeSlot([&](RawLidarSlot& dst, uint64_t) {
+        dst.mono_ts_ns = 100130000000ULL;
+        dst.record_type = 1u;
+        dst.payload_size = sizeof(L2PointPacket);
+        std::memcpy(dst.payload, &gap_pkt, sizeof(gap_pkt));
+    });
+    CHECK(raw_reader.readSlot(rseq_stale, *raw_buf));
+    ProcStepOutput gap_out;
+    CHECK(!engine.processRawSlot(*raw_buf, &desk_writer, gap_out));
+
+    // Jump +24 s ahead -> first post-gap slice resets state cleanly and must NOT emit!
+    int post_gap_emitted = 0;
+    for (int s = 0; s < 20; ++s) {
+        gap_pkt.data.info.seq = static_cast<uint32_t>(1000 + s);
+        uint64_t rseq_fresh = raw_writer.writeSlot([&](RawLidarSlot& dst, uint64_t) {
+            dst.mono_ts_ns = 124505000000ULL + static_cast<uint64_t>(s) * 5000000ULL;
+            dst.record_type = 1u;
+            dst.payload_size = sizeof(L2PointPacket);
+            std::memcpy(dst.payload, &gap_pkt, sizeof(gap_pkt));
+        });
+        CHECK(raw_reader.readSlot(rseq_fresh, *raw_buf));
+        bool did_emit = engine.processRawSlot(*raw_buf, &desk_writer, gap_out);
+        if (s == 0) CHECK(!did_emit);
+        if (did_emit) ++post_gap_emitted;
+    }
+    CHECK(post_gap_emitted >= 1);
 }
 
 } // namespace

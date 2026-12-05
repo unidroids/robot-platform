@@ -146,6 +146,7 @@ public:
         icp_.reset();
         sweep_slices_.clear();
         sweep_start_s_ = -1.0;
+        last_point_slice_s_ = -1.0;
         t_prev_ref_s_ = -1.0;
         fallback_v_m_s_ = 0.0;
         frame_idx_ = 0;
@@ -279,6 +280,13 @@ public:
         std::memcpy(&pkt, slot.payload, sizeof(pkt));
         L2Slice slice{};
         decodeSlice(pkt, slot.mono_ts_ns, slice);
+
+        // Flush stale sweep/ICP/surface state across spin-up or UDP replay gaps (> 1.5 s).
+        if (last_point_slice_s_ > 0.0 &&
+            (slice.t_end_s - last_point_slice_s_ > 1.5 || slice.t_end_s < last_point_slice_s_ - 0.5)) {
+            resetOdometry();
+        }
+        last_point_slice_s_ = slice.t_end_s;
 
         const bool use_f9r = (last_f9r_mono_s_ > 0.0) &&
                              (std::fabs(slice.t_end_s - last_f9r_mono_s_) < 0.35);
@@ -540,6 +548,7 @@ private:
 
     std::vector<L2Slice> sweep_slices_;
     double sweep_start_s_ = -1.0;
+    double last_point_slice_s_ = -1.0;
     double t_prev_ref_s_ = -1.0;
     double fallback_v_m_s_ = 0.0;
     uint64_t frame_idx_ = 0;

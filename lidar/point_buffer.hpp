@@ -35,6 +35,14 @@ public:
         float y_min   = -0.35f;
         float y_max   =  0.35f;
         bool  enabled = true;
+
+        // Horní ochranný půlkruh před/nad LiDARem v kalibrovaném rámci C [v metrech]:
+        bool  upper_enabled = true;
+        float upper_front_x =  0.51f; // CoR 0.88 m - 0.37 m
+        float upper_y_min   = -0.22f;
+        float upper_y_max   =  0.22f;
+        float upper_z_min   =  1.05f;
+        float upper_z_max   =  1.42f;
     };
 
     struct IncrementalResult {
@@ -108,7 +116,7 @@ public:
             const Eigen::Vector4f q4 = T_proc * p;
             const Eigen::Vector3f q  = q4.head<3>();
 
-            if (ignoreBox(q.x(), q.y())) {
+            if (ignoreBox(q.x(), q.y(), q.z())) {
                 continue;
             }
 
@@ -182,7 +190,7 @@ private:
         return defaultTransformMatrix();
     }
 
-    bool ignoreBox(float x_cm, float y_cm) const
+    bool ignoreBox(float x_cm, float y_cm, float z_cm) const
     {
         if (!mask_.enabled) {
             return (y_cm >= -35.0f && y_cm <=  35.0f &&
@@ -191,9 +199,19 @@ private:
 
         const float x = x_cm / 100.0f;  // zpět do metrů
         const float y = y_cm / 100.0f;
+        const float z = z_cm / 100.0f;
 
-        return (x >= mask_.x_min && x <= mask_.front_x &&
-                y >= mask_.y_min && y <= mask_.y_max);
+        if (x >= mask_.x_min && x <= mask_.front_x &&
+            y >= mask_.y_min && y <= mask_.y_max) {
+            return true;
+        }
+        if (mask_.upper_enabled &&
+            x >= mask_.x_min && x <= mask_.upper_front_x &&
+            y >= mask_.upper_y_min && y <= mask_.upper_y_max &&
+            z >= mask_.upper_z_min && z <= mask_.upper_z_max) {
+            return true;
+        }
+        return false;
     }
 
     void pushSample(const Sample &s)

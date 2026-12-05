@@ -100,6 +100,19 @@ public:
         } // lock uvolněn
 
         try {
+            reader_.clearBuffer();
+            int drained = 0;
+            while (drained < 1000 && reader_.runParse() != 0) {
+                ++drained;
+            }
+            reader_.clearBuffer();
+            if (drained > 0) {
+                std::cout << "[LIDAR] start: drained " << drained << " stale buffered packet(s)" << std::endl;
+            }
+        } catch (...) {
+        }
+
+        try {
             reader_.startRotation();
         } catch (const std::exception &e) {
             std::cerr << "[LIDAR] startRotation failed: " << e.what() << std::endl;
@@ -130,6 +143,7 @@ public:
 
         try {
             reader_.stopRotation();
+            reader_.clearBuffer();
         } catch (...) {
             std::cerr << "[LIDAR] stop: exception in stopRotation" << std::endl;
         }

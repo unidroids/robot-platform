@@ -71,6 +71,7 @@ class ExploreMotionController:
         # Sledování cíle & boundary scan
         self._dwell_start_ts: Optional[float] = None
         self._dwell_target_xy: Optional[Tuple[float, float]] = None
+        self._no_target_since_ts: Optional[float] = None
 
         # Blokování / ESCAPE
         self._blocked_since_ts: Optional[float] = None
@@ -92,6 +93,7 @@ class ExploreMotionController:
         self._init_prev_yaw_rad = None
         self._dwell_start_ts = None
         self._dwell_target_xy = None
+        self._no_target_since_ts = None
         self._blocked_since_ts = None
         self._escape_phase = ""
         self._last_v_cms = 0.0
@@ -390,14 +392,24 @@ class ExploreMotionController:
         # 5. EXPLORING / AVOIDING
         if target is None:
             if frontiers_remaining == 0 and frames_integrated >= 4:
+                self._no_target_since_ts = None
                 self.nav_state = NAV_RETURNING_HOME
-                self.nav_info = "Vše prozkoumáno, návrat domů"
+                self.nav_info = "Vše dosažitelné prozkoumáno, návrat domů"
             else:
-                self.nav_state = NAV_EXPLORING
-                self.nav_info = "Čekám na naplánování dalšího frontieru"
+                if self._no_target_since_ts is None:
+                    self._no_target_since_ts = now
+                if frames_integrated >= 4 and (now - self._no_target_since_ts) >= 3.5:
+                    self._no_target_since_ts = None
+                    self.nav_state = NAV_RETURNING_HOME
+                    self.nav_info = "Žádné dosažitelné frontiery, návrat domů"
+                else:
+                    self.nav_state = NAV_EXPLORING
+                    self.nav_info = "Čekám na naplánování dalšího frontieru"
+                    event = "FORCE_REPLAN"
             l, r = self._apply_accel_and_limits(0.0, 0.0)
             return ControlOutput(l, r, 0.0, self.nav_state, self.nav_info, event)
 
+        self._no_target_since_ts = None
         vp_dist = math.hypot(target.viewpoint_x - pose.x_m, target.viewpoint_y - pose.y_m)
         if vp_dist <= 0.42:
             self.nav_state = NAV_BOUNDARY_SCAN
@@ -407,24 +419,41 @@ class ExploreMotionController:
             l, r = self._apply_accel_and_limits(0.0, 0.0)
             return ControlOutput(l, r, 0.0, self.nav_state, self.nav_info)
 
+        path = target.path_xy if target.path_xy else [(target.viewpoint_x, target.viewpoint_y)]
+        lx, ly = self._pick_lookahead_point(path, pose.x_m, pose.y_m, lookahead_m=1.0)
+        yaw_err = wrap_pi(math.atan2(ly - pose.y_m, lx - pose.x_m) - pose.yaw_rad)
+
         # Kontrola blokování vpřed
         if obstacle_m > 0.0 and obstacle_m <= self.STOP_DISTANCE_M + 0.05:
             if self._blocked_since_ts is None:
                 self._blocked_since_ts = now
-            self.nav_state = NAV_AVOIDING
-            self.nav_info = f"Překážka {obstacle_m:.2f} m, přeplánovávám"
-            event = "FORCE_REPLAN"
-            if now - self._blocked_since_ts > 5.0:
-                self.nav_state = NAV_ESCAPE
-                self._escape_phase = "BACK"
-                self._escape_start_ts = now
-                self._escape_start_xy = (pose.x_m, pose.y_m)
-                self._escape_turn_dir = 1.0 if (int(now) % 2 == 0) else -1.0
-                self.nav_info = "Spouštím únikový manévr ESCAPE"
+            if abs(yaw_err) > math.radians(25.0):
+                if now - self._blocked_since_ts > 8.0:
+                    self.nav_state = NAV_ESCAPE
+                    self._escape_phase = "BACK"
+                    self._escape_start_ts = now
+                    self._escape_start_xy = (pose.x_m, pose.y_m)
+                    self._escape_turn_dir = 1.0 if (int(now) % 2 == 0) else -1.0
+                    self.nav_info = "Spouštím únikový manévr ESCAPE"
+                else:
+                    v_fwd_cms = 0.0
+                    w_rad_s = math.copysign(min(0.60, max(0.30, abs(yaw_err) * 0.9)), yaw_err)
+                    self.nav_state = NAV_EXPLORING
+                    self.nav_info = f"Natáčím na volnou trasu (překážka {obstacle_m:.2f} m)"
+            else:
+                self.nav_state = NAV_AVOIDING
+                self.nav_info = f"Překážka {obstacle_m:.2f} m, přeplánovávám"
+                event = "FORCE_REPLAN"
+                if now - self._blocked_since_ts > 5.0:
+                    self.nav_state = NAV_ESCAPE
+                    self._escape_phase = "BACK"
+                    self._escape_start_ts = now
+                    self._escape_start_xy = (pose.x_m, pose.y_m)
+                    self._escape_turn_dir = 1.0 if (int(now) % 2 == 0) else -1.0
+                    self.nav_info = "Spouštím únikový manévr ESCAPE"
         else:
             self._blocked_since_ts = None
             self.nav_state = NAV_EXPLORING
-            path = target.path_xy if target.path_xy else [(target.viewpoint_x, target.viewpoint_y)]
             v_fwd_cms, w_rad_s = self._follow_path_cmd(pose, path, vp_dist, self.max_speed_cms)
             self.nav_info = (
                 f"Průzkum frontieru ({vp_dist:.1f} m, zbývá {frontiers_remaining} shluků)"

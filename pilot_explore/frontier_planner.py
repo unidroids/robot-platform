@@ -312,37 +312,61 @@ class FrontierExplorer:
             ux, uy = ux_sum / u_norm, uy_sum / u_norm
 
         base_angle = math.atan2(uy, ux)
-        best_cand = None
-        best_dist = float("inf")
+        near_idx = int(np.argmin([(wx - fx) ** 2 + (wy - fy) ** 2 for wx, wy in zip(fxs, fys)]))
+        near_fx, near_fy = fxs[near_idx], fys[near_idx]
 
-        for d_view in (2.0, 1.5, 2.6, 1.0, 0.4):
-            for ang_off_deg in (0.0, -25.0, 25.0, -55.0, 55.0, 180.0):
-                ang = base_angle + math.radians(ang_off_deg)
-                cand_x = fx - d_view * math.cos(ang)
-                cand_y = fy - d_view * math.sin(ang)
-                if math.hypot(cand_x, cand_y) > self.radius_m - 0.35:
-                    continue
-                vix, viy = plan_grid.world_to_idx(cand_x, cand_y)
-                if not plan_grid.in_bounds(vix, viy):
-                    continue
-                if not plan_grid.cspace_free[vix, viy]:
-                    continue
-                if plan_grid.dist_m[vix, viy] < self.viewpoint_clearance_m:
-                    continue
-                wd = float(wave_dist[vix, viy])
-                if not math.isfinite(wd):
-                    continue
-                if not self._has_line_of_sight(plan_grid, cand_x, cand_y, fx, fy):
-                    continue
-                if wd < best_dist:
-                    best_dist = wd
-                    vyaw = math.atan2(fy - cand_y, fx - cand_x)
-                    vx_w, vy_w = plan_grid.idx_to_world(vix, viy)
-                    best_cand = (vix, viy, vx_w, vy_w, vyaw, fx, fy, has_boundary)
-            if best_cand is not None:
-                break
+        def search_pass(
+            distances: Tuple[float, ...],
+            angles_deg: Tuple[float, ...],
+            min_clearance_m: float,
+            los_targets: Tuple[Tuple[float, float], ...],
+        ) -> Optional[Tuple[int, int, float, float, float, float, float, bool]]:
+            best_cand = None
+            best_dist = float("inf")
+            for d_view in distances:
+                for ang_off_deg in angles_deg:
+                    ang = base_angle + math.radians(ang_off_deg)
+                    cand_x = fx - d_view * math.cos(ang)
+                    cand_y = fy - d_view * math.sin(ang)
+                    if math.hypot(cand_x, cand_y) > self.radius_m - 0.35:
+                        continue
+                    vix, viy = plan_grid.world_to_idx(cand_x, cand_y)
+                    if not plan_grid.in_bounds(vix, viy):
+                        continue
+                    if not plan_grid.cspace_free[vix, viy]:
+                        continue
+                    if plan_grid.dist_m[vix, viy] < min_clearance_m:
+                        continue
+                    wd = float(wave_dist[vix, viy])
+                    if not math.isfinite(wd):
+                        continue
+                    if not any(self._has_line_of_sight(plan_grid, cand_x, cand_y, tx, ty) for tx, ty in los_targets):
+                        continue
+                    if wd < best_dist:
+                        best_dist = wd
+                        vyaw = math.atan2(fy - cand_y, fx - cand_x)
+                        vx_w, vy_w = plan_grid.idx_to_world(vix, viy)
+                        best_cand = (vix, viy, vx_w, vy_w, vyaw, fx, fy, has_boundary)
+                if best_cand is not None:
+                    break
+            return best_cand
 
-        return best_cand
+        cand = search_pass(
+            distances=(2.0, 1.5, 2.6, 1.0, 0.4),
+            angles_deg=(0.0, -25.0, 25.0, -55.0, 55.0, 180.0),
+            min_clearance_m=self.viewpoint_clearance_m,
+            los_targets=((fx, fy),),
+        )
+        if cand is not None:
+            return cand
+
+        # Záložní průchod pro úzké místnosti / dveře: uvolníme clearance k C-space hranici a povolíme šikmé úhly
+        return search_pass(
+            distances=(1.6, 1.1, 0.7, 0.4, 2.2),
+            angles_deg=(0.0, -25.0, 25.0, -55.0, 55.0, -90.0, 90.0, -135.0, 135.0, 180.0),
+            min_clearance_m=min(self.viewpoint_clearance_m, 0.38),
+            los_targets=((fx, fy), (near_fx, near_fy)),
+        )
 
     def select_next_target(
         self,
@@ -354,7 +378,7 @@ class FrontierExplorer:
         now: float = 0.0,
     ) -> Tuple[Optional[FrontierTarget], int]:
         """
-        Vybere nejlepší další pozorovací bod frontieru a vrátí `(FrontierTarget | None, počet_shluků)`.
+        Vybere nejlepší další pozorovací bod frontieru a vrátí `(FrontierTarget | None, počet_dosažitelných_shluků)`.
         """
         clusters = self.detect_frontier_clusters(plan_grid, now=now)
         if not clusters:
@@ -363,15 +387,17 @@ class FrontierExplorer:
         rix, riy = plan_grid.world_to_idx(robot_x, robot_y)
         wave_dist, parent, start_cell = self.wavefront_dijkstra(plan_grid, rix, riy)
         if start_cell is None:
-            return None, len(clusters)
+            return None, 0
 
         best_target: Optional[FrontierTarget] = None
         best_score = float("inf")
+        reachable_count = 0
 
         for cid, (cx_arr, cy_arr) in enumerate(clusters):
             vp = self._find_viewpoint_for_cluster(plan_grid, cx_arr, cy_arr, wave_dist)
             if vp is None:
                 continue
+            reachable_count += 1
             vix, viy, vx, vy, vyaw, fx, fy, is_boundary = vp
             d_path = float(wave_dist[vix, viy])
             gain = len(cx_arr)
@@ -413,7 +439,7 @@ class FrontierExplorer:
                     score=score,
                 )
 
-        return best_target, len(clusters)
+        return best_target, reachable_count
 
     def plan_path_to(
         self,

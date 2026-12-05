@@ -153,7 +153,7 @@ class ExplorePilotService:
             return
         if not ok and self.state == "RUNNING":
             self.pause_service(source="OOW_TCP", info="Ztraceno OOW spojení")
-        elif ok and not was_ok and self.state == "PAUSED" and self.source == "OOW_TCP":
+        elif ok and not was_ok and self.state == "PAUSED" and self.source == "OOW_TCP" and self._oow_zmq_ok:
             self.resume_service(source="OOW_TCP", info="OOW spojení obnoveno")
 
     def start_service(self, config: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
@@ -202,6 +202,7 @@ class ExplorePilotService:
         self._nav_state = self.controller.nav_state
         self._nav_info = self.controller.nav_info
         self._current_speed_cms = 0.0
+        self._oow_zmq_ok = True
         self._force_replan_event.set()
 
         if self.logger:
@@ -270,10 +271,10 @@ class ExplorePilotService:
             return "OK"
         return "ERR: NOT RUNNING"
 
-    def stop_service(self) -> str:
+    def stop_service(self, source: str = "USER", info: str = "Zastaveno příkazem STOP") -> str:
         self.state = "STOPPED"
-        self.source = "USER"
-        self.status_info = "Zastaveno příkazem STOP"
+        self.source = source
+        self.status_info = info
         self._nav_state = NAV_IDLE
         self._send_stop_motors()
         self._export_outputs_once()
@@ -357,6 +358,10 @@ class ExplorePilotService:
         }
         return json.dumps(data, ensure_ascii=False)
 
+    @staticmethod
+    def _distance_cm_to_m(d_cm: float) -> float:
+        return d_cm / 100.0
+
     def _effective_obstacle_m(self, now: float) -> float:
         vals = []
         if self._last_lidar_dist_ts > 0.0 and (now - self._last_lidar_dist_ts) <= 1.0 and self._lidar_distance_m >= 0.0:
@@ -417,11 +422,10 @@ class ExplorePilotService:
                     msg = json.loads(payload_str)
                     d_cm = float(msg.get("distance", -1.0))
                     if d_cm >= 0.0:
-                        # distance evaluator posílá metry nebo cm dle konfigurace -> normalize: > 50 je v cm
-                        self._lidar_distance_m = (d_cm / 100.0) if d_cm > 30.0 else d_cm
+                        self._lidar_distance_m = self._distance_cm_to_m(d_cm)
                         self._last_lidar_dist_ts = now
                 elif topic in ("STATUS", "CMD"):
-                    self._handle_oow_zmq(payload_str)
+                    self._handle_oow_zmq(payload_str, topic=topic)
             except zmq.Again:
                 time.sleep(0.01)
             except Exception as e:
@@ -433,18 +437,32 @@ class ExplorePilotService:
         except Exception:
             pass
 
-    def _handle_oow_zmq(self, payload: str) -> None:
+    def _handle_oow_zmq(self, payload: str, topic: str = "CMD") -> None:
         up = payload.strip().upper()
+        if up == "STOP":
+            if self.state in ("RUNNING", "PAUSED"):
+                self.stop_service(source="OOW_ZMQ", info="Zastaveno příkazem OOW STOP")
+            return
+        if up == "PAUSE":
+            if self.state == "RUNNING":
+                self.pause_service(source="OOW_ZMQ", info="Pozastaveno příkazem OOW PAUSE")
+            return
+        if up == "RESUME":
+            self._oow_zmq_ok = True
+            if self.state == "PAUSED" and (not self.require_oow or self._oow_tcp_ok):
+                self.resume_service(source="OOW_ZMQ", info="Obnoveno příkazem OOW RESUME")
+            return
+
         if not self.require_oow:
             return
-        if up in ("OFF", "STOP", "PAUSE"):
+        if up == "OFF":
             self._oow_zmq_ok = False
             if self.state == "RUNNING":
-                self.pause_service(source="OOW_ZMQ", info=f"OOW signál {up}")
+                self.pause_service(source="OOW_ZMQ", info="OOW dohled odpojen (timeout BLE)")
         elif up == "ON":
             self._oow_zmq_ok = True
-            if self.state == "PAUSED" and self.source == "OOW_ZMQ":
-                self.resume_service(source="OOW_ZMQ", info="OOW ON obnoveno")
+            if self.state == "PAUSED" and self.source == "OOW_ZMQ" and self._oow_tcp_ok:
+                self.resume_service(source="OOW_ZMQ", info="OOW dohled obnoven")
 
     def _planning_loop(self) -> None:
         while self.running:

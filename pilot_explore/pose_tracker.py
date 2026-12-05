@@ -103,14 +103,20 @@ class ExplorePoseTracker:
         return rx, ry, ryaw
 
     def _accumulate_distance(self, nx: float, ny: float) -> None:
-        if self._has_prev_pos:
-            step = math.hypot(nx - self._prev_x, ny - self._prev_y)
-            if 0.001 < step < 2.0:
-                self.traveled_m += step
-        else:
+        if not self._has_prev_pos:
             self._has_prev_pos = True
-        self._prev_x = nx
-        self._prev_y = ny
+            self._prev_x = nx
+            self._prev_y = ny
+            return
+        step = math.hypot(nx - self._prev_x, ny - self._prev_y)
+        if step >= 2.0:
+            # Přeskok / reset pózy -> jen překotvíme referenční bod bez přičtení
+            self._prev_x = nx
+            self._prev_y = ny
+        elif step >= 0.03:
+            self.traveled_m += step
+            self._prev_x = nx
+            self._prev_y = ny
 
     def update_local_odom(self, msg: Dict[str, Any], now: Optional[float] = None) -> None:
         """Zpracuje zprávu `LOCAL_ODOM` z 9009 FUSION."""

@@ -28,18 +28,22 @@ OOW_PORT = 9030
 
 async def oow_poller(service: ExplorePilotService, oow_port: int = OOW_PORT) -> None:
     print(f"[PILOT-EXPLORE][OOW] Spouštím poller na portu {oow_port}")
+    consec_err = 0
     while service.running:
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", oow_port)
             writer.write(b"OOW\n")
             await writer.drain()
-            data = await asyncio.wait_for(reader.readline(), timeout=0.5)
+            data = await asyncio.wait_for(reader.readline(), timeout=1.0)
             status = data.decode("utf-8", errors="ignore").strip()
+            consec_err = 0
             service.set_oow_tcp_ok(status == "ON")
             writer.close()
             await writer.wait_closed()
         except Exception:
-            service.set_oow_tcp_ok(False)
+            consec_err += 1
+            if consec_err >= 2:
+                service.set_oow_tcp_ok(False)
         await asyncio.sleep(1.0)
 
 

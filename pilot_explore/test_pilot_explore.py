@@ -20,7 +20,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from pilot_explore.frontier_planner import FrontierExplorer
+from pilot_explore.frontier_planner import FrontierExplorer, FrontierTarget
 from pilot_explore.grid_map import (
     STATE_FREE,
     STATE_OBSTACLE_3D,
@@ -31,6 +31,7 @@ from pilot_explore.grid_map import (
 from pilot_explore.main import handle_client, parse_start_args
 from pilot_explore.motion_controller import (
     ExploreMotionController,
+    NAV_EXPLORING,
     NAV_FINISHED,
     NAV_INIT_SCAN,
     NAV_RETURNING_HOME,
@@ -162,6 +163,24 @@ class TestExplorePoseTracker(unittest.TestCase):
         tr.update_lidar_odo({"pose_x": 100.0, "pose_y": 99.0, "pose_yaw": 0.1}, now=2.1)
         self.assertEqual(tr.pose.source, "LIDAR_ODO_FALLBACK")
         self.assertAlmostEqual(tr.pose.x_m, 1.0, places=4)
+
+    def test_stationary_jitter_deadband(self):
+        tr = ExplorePoseTracker()
+        tr.update_local_odom({"ready": True, "x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0}, now=0.0)
+        # 100 vzorků stacionárního šumu +-0.008 m nesmí navyšovat traveled_m
+        for i in range(1, 101):
+            jx = 0.008 if (i % 2 == 0) else -0.008
+            jy = -0.006 if (i % 3 == 0) else 0.006
+            tr.update_local_odom({"ready": True, "x_m": jx, "y_m": jy, "yaw_deg": 0.0}, now=0.1 * i)
+        self.assertEqual(tr.traveled_m, 0.0)
+
+        # Plynulý pohyb o 1.0 m po 1 cm krocích se musí správně nasčítat přes práh 3 cm
+        tr.update_local_odom({"ready": True, "x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0}, now=11.0)
+        tr.traveled_m = 0.0
+        for step_i in range(1, 101):
+            tr.update_local_odom({"ready": True, "x_m": 0.01 * step_i, "y_m": 0.0, "yaw_deg": 0.0}, now=11.0 + 0.1 * step_i)
+        self.assertGreaterEqual(tr.traveled_m, 0.95)
+        self.assertLessEqual(tr.traveled_m, 1.05)
 
 
 class TestTraversabilityGridMap(unittest.TestCase):
@@ -409,6 +428,137 @@ class TestPilotExploreTCP(unittest.TestCase):
         self.assertEqual(parse_start_args(""), (True, {"radius_m": 50.0}))
         self.assertEqual(parse_start_args("25"), (True, {"radius_m": 25.0}))
         self.assertFalse(parse_start_args("abc")[0])
+
+
+class TestPilotExploreRegressions(unittest.TestCase):
+    def test_oow_zmq_lifecycle_and_distance_units(self):
+        svc = ExplorePilotService()
+        try:
+            ok, msg = svc.start_service({"radius_m": 15.0, "require_oow": True})
+            self.assertTrue(ok, msg)
+            svc.set_oow_tcp_ok(True)
+            self.assertEqual(svc.state, "RUNNING")
+
+            # CMD PAUSE pozastaví bez otrávení _oow_zmq_ok; CMD RESUME obnoví
+            svc._handle_oow_zmq("PAUSE", topic="CMD")
+            self.assertEqual(svc.state, "PAUSED")
+            self.assertTrue(svc._oow_zmq_ok)
+            svc._handle_oow_zmq("RESUME", topic="CMD")
+            self.assertEqual(svc.state, "RUNNING")
+
+            # STATUS OFF pozastaví s _oow_zmq_ok=False; STATUS ON automaticky obnoví
+            svc._handle_oow_zmq("OFF", topic="STATUS")
+            self.assertEqual(svc.state, "PAUSED")
+            self.assertFalse(svc._oow_zmq_ok)
+            svc._handle_oow_zmq("ON", topic="STATUS")
+            self.assertEqual(svc.state, "RUNNING")
+            self.assertTrue(svc._oow_zmq_ok)
+
+            # CMD STOP zastaví z RUNNING i z PAUSED na STOPPED
+            svc._handle_oow_zmq("STOP", topic="CMD")
+            self.assertEqual(svc.state, "STOPPED")
+            self.assertEqual(svc.source, "OOW_ZMQ")
+
+            ok2, _ = svc.start_service({"radius_m": 15.0, "require_oow": True})
+            self.assertTrue(ok2)
+            svc.set_oow_tcp_ok(True)
+            svc._handle_oow_zmq("PAUSE", topic="CMD")
+            self.assertEqual(svc.state, "PAUSED")
+            svc._handle_oow_zmq("STOP", topic="CMD")
+            self.assertEqual(svc.state, "STOPPED")
+
+            # DISTANCE v cm -> m (25.0 cm == 0.25 m, ne 25.0 m)
+            self.assertAlmostEqual(svc._distance_cm_to_m(25.0), 0.25, places=4)
+            self.assertAlmostEqual(svc._distance_cm_to_m(70.5), 0.705, places=4)
+        finally:
+            svc.shutdown()
+
+    def test_unreachable_frontiers_finish_cleanly_without_deadlock(self):
+        gmap = TraversabilityGridMap(radius_m=8.0, cell_size_m=0.10, pad_m=2.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+        # Uvnitř uzavřená FREE místnost ([-1.2, 1.2]^2), vně zdi ještě pás FREE sousedící s UNKNOWN -> nedosažitelné shluky
+        cls_grid = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(K_GRID_N):
+            xb = -6.0 + (ix + 0.5) * 0.10
+            for iy in range(K_GRID_N):
+                yb = -6.0 + (iy + 0.5) * 0.10
+                r_box = max(abs(xb), abs(yb))
+                if 1.1 <= r_box <= 1.5:
+                    cls_grid[ix, iy] = CellClass.OBSTACLE
+                elif r_box < 1.1 or (1.5 < r_box <= 2.3 and abs(xb) < 1.0):
+                    cls_grid[ix, iy] = CellClass.SMOOTH
+        for _ in range(4):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid)
+
+        plan = gmap.build_planning_grid(hard_radius_m=0.36)
+        planner = FrontierExplorer(radius_m=8.0)
+        raw_clusters = planner.detect_frontier_clusters(plan, now=0.0)
+        self.assertGreater(len(raw_clusters), 0)
+
+        target, reachable_cnt = planner.select_next_target(plan, 0.0, 0.0, 0.0, now=0.0)
+        self.assertIsNone(target)
+        self.assertEqual(reachable_cnt, 0)
+
+        ctrl = ExploreMotionController(radius_m=8.0, scan_on_start=False)
+        ctrl.start()
+        pose = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+        out1 = ctrl.step(1.0, pose, obstacle_m=2.0, target=None, frontiers_remaining=0, home_path=[], plan_grid=plan, frames_integrated=4)
+        self.assertEqual(out1.nav_state, NAV_RETURNING_HOME)
+        out2 = ctrl.step(1.1, pose, obstacle_m=2.0, target=None, frontiers_remaining=0, home_path=[], plan_grid=plan, frames_integrated=4)
+        self.assertEqual(out2.nav_state, NAV_FINISHED)
+
+        # Záložní timeout i kdyby frontiers_remaining zůstalo > 0 bez cíle
+        ctrl2 = ExploreMotionController(radius_m=8.0, scan_on_start=False)
+        ctrl2.start()
+        out_wait = ctrl2.step(10.0, pose, obstacle_m=2.0, target=None, frontiers_remaining=2, home_path=[], plan_grid=plan, frames_integrated=4)
+        self.assertEqual(out_wait.nav_state, NAV_EXPLORING)
+        out_timeout = ctrl2.step(13.6, pose, obstacle_m=2.0, target=None, frontiers_remaining=2, home_path=[], plan_grid=plan, frames_integrated=4)
+        self.assertEqual(out_timeout.nav_state, NAV_RETURNING_HOME)
+
+    def test_tight_indoor_doorway_viewpoint_and_blocked_front_rotation(self):
+        gmap = TraversabilityGridMap(radius_m=10.0, cell_size_m=0.10, pad_m=2.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+        # Místnost s úzkými dveřmi širokými ~0.9 m na x=1.6..1.8, y in [-0.45, +0.45], za dveřmi kousek FREE vedoucí do UNKNOWN
+        cls_grid = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(K_GRID_N):
+            xb = -6.0 + (ix + 0.5) * 0.10
+            for iy in range(K_GRID_N):
+                yb = -6.0 + (iy + 0.5) * 0.10
+                if abs(xb) <= 2.2 and abs(yb) <= 2.2:
+                    if xb >= 1.6 and xb <= 1.8 and abs(yb) >= 0.45:
+                        cls_grid[ix, iy] = CellClass.OBSTACLE
+                    elif xb <= 1.9 or abs(yb) < 0.45:
+                        cls_grid[ix, iy] = CellClass.SMOOTH
+        for _ in range(4):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid)
+
+        plan = gmap.build_planning_grid(hard_radius_m=0.36)
+        planner = FrontierExplorer(radius_m=10.0)
+        tgt, reachable_cnt = planner.select_next_target(plan, 0.0, 0.0, 0.0, now=0.0)
+        self.assertIsNotNone(tgt)
+        self.assertGreaterEqual(reachable_cnt, 1)
+
+        # Robot stojí čelem ke zdi (obstacle_m=0.45), ale trasa vede vlevo (+Y): musí se bezpečně otáčet na místě
+        ctrl = ExploreMotionController(radius_m=10.0, scan_on_start=False)
+        ctrl.start()
+        pose = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+        side_tgt = FrontierTarget(
+            cluster_id=0,
+            viewpoint_x=0.0,
+            viewpoint_y=2.0,
+            viewpoint_yaw_rad=math.pi / 2.0,
+            frontier_x=0.0,
+            frontier_y=2.5,
+            gain_cells=5,
+            path_dist_m=2.0,
+            path_xy=[(0.0, 1.0), (0.0, 2.0)],
+            is_boundary=False,
+            score=1.0,
+        )
+        out = ctrl.step(1.0, pose, obstacle_m=0.45, target=side_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        self.assertEqual(out.nav_state, NAV_EXPLORING)
+        self.assertAlmostEqual(out.left_cms + out.right_cms, 0.0, places=3)
+        self.assertGreater(out.right_cms, out.left_cms)
 
 
 if __name__ == "__main__":

@@ -277,6 +277,63 @@ void testSurfaceAnalyzer() {
     }
     auto res5 = sa.finalizeFrame(calib);
     CHECK(res5.min_corridor_dist_cor_m > 5.0);
+
+    // 5. Flat indoor floor with large self-mask / shadow gap (slot_gap = 6, ds > 0.70, dz = 0.0):
+    //    must NOT trigger phantom NEGATIVE_DROP hazard!
+    sa.reset();
+    for (int sweep = 0; sweep < 5; ++sweep) {
+        LeveledSlice sl;
+        sl.point_num = 26;
+        for (uint32_t j = 0; j <= 4; ++j) {
+            sl.slots[j].valid = true;
+            sl.slots[j].p_B_leveled = {0.70 + j * 0.10, 0.0, 0.0};
+        }
+        for (uint32_t j = 11; j < sl.point_num; ++j) {
+            sl.slots[j].valid = true;
+            sl.slots[j].p_B_leveled = {1.90 + (j - 11) * 0.12, 0.0, 0.0};
+        }
+        sa.ingestSlice(sl, false);
+    }
+    auto res6 = sa.finalizeFrame(calib);
+    CHECK(res6.hazard_cells == 0);
+    CHECK(res6.min_corridor_clearance_m > 4.0);
+
+    // 6. Genuine radial negative drop (dz = -0.25 m beyond r0 > 0.85 m) -> MUST detect hazard!
+    sa.reset();
+    for (int sweep = 0; sweep < 5; ++sweep) {
+        LeveledSlice sl;
+        sl.point_num = 20;
+        for (uint32_t j = 0; j <= 5; ++j) {
+            sl.slots[j].valid = true;
+            sl.slots[j].p_B_leveled = {0.90 + j * 0.10, 0.0, 0.0};
+        }
+        for (uint32_t j = 10; j < sl.point_num; ++j) {
+            sl.slots[j].valid = true;
+            sl.slots[j].p_B_leveled = {2.00 + (j - 10) * 0.12, 0.0, -0.25};
+        }
+        sa.ingestSlice(sl, false);
+    }
+    auto res7 = sa.finalizeFrame(calib);
+    CHECK(res7.hazard_cells > 0);
+    CHECK(res7.min_corridor_clearance_m < 1.5);
+
+    // 7. Horizontal sweep along a vertical wall/bed (z = 0.80 m, dz = 0) over flat concrete floor:
+    //    must classify the wall as OBSTACLE/OVERHANG and keep floor SMOOTH, NOT ROUGH/STEP_HAZARD!
+    sa.reset();
+    for (int sweep = 0; sweep < 4; ++sweep) {
+        auto sl = makeGroundSlice(0.0, 0.0, false, -1.0, 0.0, -1.0, 0.0, -1.0);
+        sa.ingestSlice(sl, false);
+        LeveledSlice wall_sl;
+        wall_sl.point_num = 25;
+        for (uint32_t j = 0; j < wall_sl.point_num; ++j) {
+            wall_sl.slots[j].valid = true;
+            wall_sl.slots[j].p_B_leveled = {2.0, -1.0 + static_cast<double>(j) * 0.08, 0.80};
+        }
+        sa.ingestSlice(wall_sl, false);
+    }
+    auto res8 = sa.finalizeFrame(calib);
+    CHECK(res8.obstacle_cells > 5);
+    CHECK(res8.hazard_cells == 0);
 }
 
 void testAnchorBlockStore() {

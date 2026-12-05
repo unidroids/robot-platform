@@ -236,9 +236,12 @@ public:
                 dz = p.z - p0.z;
                 slot_gap = pts[k].slot_idx - pts[prev_k].slot_idx;
 
-                // Negative drop / shadow hole detection: rays miss behind edge or drop > 14 cm sharply ahead.
-                if (slot_gap > 2 && p.x > 0.6 && p0.x > 0.5 && p.x < 5.0 &&
-                    (ds > 0.70 || dz < -0.14)) {
+                // Negative drop / shadow hole detection: require genuine downward drop along the same ray outside self-mask.
+                double r0 = std::hypot(p0.x, p0.y);
+                double r1 = std::hypot(p.x, p.y);
+                double az_diff = std::fabs(std::atan2(p.y * p0.x - p.x * p0.y, p.x * p0.x + p.y * p0.y));
+                if (slot_gap > 2 && r0 > 0.85 && r1 > r0 + 0.30 && r1 < 5.2 &&
+                    az_diff < 0.12 && dz < -0.16) {
                     if (std::fabs(static_cast<float>(p0.z) - slice_ground_z) < 0.15f) {
                         int nx = coordToIdx(p0.x + 0.15 * (p.x - p0.x) / std::max(0.1, ds));
                         int ny = coordToIdx(p0.y + 0.15 * (p.y - p0.y) / std::max(0.1, ds));
@@ -246,6 +249,14 @@ public:
                             at(nx, ny).neg_hits = std::min(4.0f, at(nx, ny).neg_hits + 0.7f);
                         }
                     }
+                }
+
+                // Reset running ground across large spatial / angular discontinuities so walls or furniture aren't treated as ground.
+                if (ds > 0.45 || slot_gap > 3) {
+                    float cell_g = estimateLocalGroundZ(pts[k].ix, pts[k].iy);
+                    slice_ground_z = (std::fabs(static_cast<float>(p.z) - cell_g) < 0.20f)
+                                         ? static_cast<float>(p.z)
+                                         : cell_g;
                 }
 
                 if (ds >= 0.005 && ds <= 0.45 && slot_gap <= 3) {
@@ -258,31 +269,38 @@ public:
                 }
             }
 
-            float rel_z = static_cast<float>(p.z) - slice_ground_z;
+            float ref_ground_z = (cell.ground_count >= 1.5f)
+                                     ? std::min(slice_ground_z, cell.ground_mean_z)
+                                     : slice_ground_z;
+            float rel_z = static_cast<float>(p.z) - ref_ground_z;
             // Ignore high overhangs/ceilings above robot clearance height (used by LIDAR-ODO, not obstacle).
             if (rel_z > cfg_.clearance_height_m) {
                 continue;
             }
 
-            // Sharp vertical obstacle / wall: steep rise (> 45 deg) or > 15 cm above slice ground on a jump.
+            // Sharp vertical obstacle / wall: steep rise (> 45 deg) or any point > 18 cm above slice/known ground.
             bool sharp_vertical_jump = (have_prev && ds < 0.35 && slope > 1.0 && rel_z > 0.10f);
-            bool tall_above_slice = (rel_z > 0.18f && (!have_prev || ds > 0.45 || pt_is_elevated[k] || slope > 0.75));
+            bool tall_above_slice = (rel_z > 0.18f && !pt_is_slope[k]);
             if ((sharp_vertical_jump || tall_above_slice) && rel_z <= cfg_.clearance_height_m) {
                 bool multi_pt = (k > 0 && std::fabs(pts[k - 1].p.z - p.z) < 0.18) ||
                                 (k + 1 < M && std::fabs(pts[k + 1].p.z - p.z) < 0.18);
-                if (multi_pt || rel_z > 0.22f) {
+                if (multi_pt) {
                     cell.obs_hits = std::min(4.0f, cell.obs_hits + 0.65f);
                     cell.obs_max_z = std::max(cell.obs_max_z, static_cast<float>(p.z));
                     cell.obs_min_z = std::min(cell.obs_min_z, static_cast<float>(p.z));
                     if (rel_z > 0.40f && cell.ground_count > 1.0f) {
                         cell.overhang_hits = std::min(4.0f, cell.overhang_hits + 0.4f);
                     }
-                    continue;
+                } else {
+                    cell.obs_hits = std::min(4.0f, cell.obs_hits + 0.35f);
                 }
+                continue;
             }
 
-            // Advance running slice ground elevation along continuous surfaces (flat OR continuous ramps).
-            if (!pt_is_elevated[k] && (slope <= 0.85 || std::fabs(dz) < 0.12)) {
+            // Advance running slice ground elevation ONLY along continuous ground (never across jumps).
+            if (!pt_is_elevated[k] && !pt_is_slope[k] &&
+                (!have_prev || (ds <= 0.45 && slot_gap <= 3)) &&
+                std::fabs(static_cast<float>(p.z) - slice_ground_z) < 0.15f) {
                 slice_ground_z = static_cast<float>(p.z);
             }
 
@@ -291,25 +309,33 @@ public:
             } else if (pt_is_slope[k]) {
                 cell.slope_hits = std::min(4.0f, cell.slope_hits + 0.65f);
                 cell.ground_mean_z = static_cast<float>(p.z);
+            } else if (rel_z > 0.12f) {
+                cell.hazard_hits = std::min(4.0f, cell.hazard_hits + 0.55f);
             } else {
-                // Valid ground / surface sample: update Welford running mean & variance.
-                if (cell.ground_count > 25.0f) {
-                    const float f = 24.0f / cell.ground_count;
-                    cell.ground_count *= f;
-                    cell.ground_m2 *= f;
+                // Valid ground / surface sample: update Welford running mean & variance,
+                // skipping stray Z-outliers relative to already confirmed ground.
+                if (cell.ground_count < 0.5f ||
+                    std::fabs(static_cast<float>(p.z) - cell.ground_mean_z) <= 0.12f) {
+                    if (cell.ground_count > 25.0f) {
+                        const float f = 24.0f / cell.ground_count;
+                        cell.ground_count *= f;
+                        cell.ground_m2 *= f;
+                    }
+                    cell.ground_count += 1.0f;
+                    float delta = static_cast<float>(p.z) - cell.ground_mean_z;
+                    cell.ground_mean_z += delta / cell.ground_count;
+                    float delta2 = static_cast<float>(p.z) - cell.ground_mean_z;
+                    cell.ground_m2 += delta * delta2;
                 }
-                cell.ground_count += 1.0f;
-                float delta = static_cast<float>(p.z) - cell.ground_mean_z;
-                cell.ground_mean_z += delta / cell.ground_count;
-                float delta2 = static_cast<float>(p.z) - cell.ground_mean_z;
-                cell.ground_m2 += delta * delta2;
                 cell.free_hits = std::min(6.0f, cell.free_hits + 0.45f);
-                cell.obs_hits = std::max(0.0f, cell.obs_hits - 0.50f);
+                cell.obs_hits = std::max(0.0f, cell.obs_hits - 0.30f);
                 cell.neg_hits = std::max(0.0f, cell.neg_hits - 0.40f);
                 cell.slope_hits = std::max(0.0f, cell.slope_hits - 0.30f);
+                cell.hazard_hits = std::max(0.0f, cell.hazard_hits - 0.35f);
 
                 // Clear dynamic hits in intermediate cells spanned by a continuous unobstructed ground segment.
-                if (have_prev && ds > 0.09 && ds < 0.65 && !pt_is_elevated[prev_k] && !pt_is_slope[prev_k]) {
+                if (have_prev && slot_gap <= 3 && std::fabs(dz) < 0.15 &&
+                    ds > 0.09 && ds < 0.65 && !pt_is_elevated[prev_k] && !pt_is_slope[prev_k]) {
                     const Vec3d& p0 = pts[prev_k].p;
                     int steps = std::max(2, static_cast<int>(std::ceil(ds / (0.5 * cfg_.cell_size_m))));
                     for (int st = 1; st < steps; ++st) {
@@ -323,6 +349,8 @@ public:
                             SurfaceCell& mid = at(mix, miy);
                             mid.free_hits = std::min(6.0f, mid.free_hits + 0.35f);
                             mid.obs_hits = std::max(0.0f, mid.obs_hits - 0.45f);
+                            mid.neg_hits = std::max(0.0f, mid.neg_hits - 0.35f);
+                            mid.hazard_hits = std::max(0.0f, mid.hazard_hits - 0.25f);
                         }
                     }
                 }

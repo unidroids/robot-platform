@@ -68,6 +68,8 @@ class ExplorePilotService:
         self._lock = threading.Lock()
         self._latest_frame: Optional[DeskewedFrame] = None
         self._last_integrated_seq = 0
+        self._pending_frames: List[Tuple[DeskewedFrame, Tuple[float, float, float]]] = []
+        self._last_queued_seq = 0
         self._plan_grid: Optional[PlanningGrid] = None
         self._current_target: Optional[FrontierTarget] = None
         self._frontiers_count = 0
@@ -80,6 +82,7 @@ class ExplorePilotService:
         # Vstupní telemetrie a watchdog časovače
         self._lidar_distance_m = -1.0
         self._last_lidar_dist_ts = -1.0
+        self._lidar_wait_since_ts: Optional[float] = None
         self._surface_corridor_m = -1.0
         self._last_surface_ts = -1.0
         self._oow_tcp_ok = False
@@ -190,6 +193,8 @@ class ExplorePilotService:
         with self._lock:
             self._latest_frame = None
             self._last_integrated_seq = 0
+            self._pending_frames = []
+            self._last_queued_seq = 0
             self._plan_grid = self.grid_map.build_planning_grid()
             self._current_target = None
             self._frontiers_count = 0
@@ -201,6 +206,7 @@ class ExplorePilotService:
         self._nav_state = self.controller.nav_state
         self._nav_info = self.controller.nav_info
         self._current_speed_cms = 0.0
+        self._lidar_wait_since_ts = None
         self._oow_zmq_ok = True
         self._force_replan_event.set()
 
@@ -407,8 +413,7 @@ class ExplorePilotService:
                         self.shm_reader.open_posix()
                     frame = self.shm_reader.read_latest()
                     if frame is not None:
-                        with self._lock:
-                            self._latest_frame = frame
+                        self._queue_surface_frame(frame)
                 elif topic == "LIDAR_DESKEW_PTR":
                     msg = json.loads(payload_str)
                     seq = int(msg.get("seq", 0))
@@ -416,8 +421,7 @@ class ExplorePilotService:
                         self.shm_reader.open_posix()
                     frame = self.shm_reader.read_slot(seq) if seq > 0 else self.shm_reader.read_latest()
                     if frame is not None:
-                        with self._lock:
-                            self._latest_frame = frame
+                        self._queue_surface_frame(frame)
                 elif topic == "DISTANCE":
                     msg = json.loads(payload_str)
                     d_cm = float(msg.get("distance", -1.0))
@@ -436,6 +440,16 @@ class ExplorePilotService:
             sub.close(linger=0)
         except Exception:
             pass
+
+    def _queue_surface_frame(self, frame: DeskewedFrame) -> None:
+        p = self.pose_tracker.pose
+        with self._lock:
+            self._latest_frame = frame
+            if p.valid and frame.seq != self._last_queued_seq:
+                self._pending_frames.append((frame, (p.x_m, p.y_m, p.yaw_rad)))
+                if len(self._pending_frames) > 8:
+                    self._pending_frames = self._pending_frames[-8:]
+                self._last_queued_seq = frame.seq
 
     def _handle_oow_zmq(self, payload: str, topic: str = "CMD") -> None:
         up = payload.strip().upper()
@@ -466,7 +480,7 @@ class ExplorePilotService:
 
     def _planning_loop(self) -> None:
         while self.running:
-            self._force_replan_event.wait(timeout=0.5)
+            self._force_replan_event.wait(timeout=0.25)
             self._force_replan_event.clear()
 
             if self.state not in ("RUNNING", "PAUSED") or self.grid_map is None or self.planner is None:
@@ -478,11 +492,26 @@ class ExplorePilotService:
                 continue
 
             with self._lock:
+                pending = list(self._pending_frames)
+                self._pending_frames.clear()
                 frame = self._latest_frame
                 prev_seq = self._last_integrated_seq
                 cur_tgt = self._current_target
 
-            if frame is not None and frame.seq != prev_seq:
+            integrated_any = False
+            for q_frame, (qx, qy, qyaw) in pending:
+                if q_frame.seq > prev_seq:
+                    self.grid_map.integrate_surface_patch(
+                        qx,
+                        qy,
+                        qyaw,
+                        q_frame.cls_grid,
+                        roughness_mm=q_frame.roughness_mm,
+                    )
+                    prev_seq = q_frame.seq
+                    integrated_any = True
+
+            if not integrated_any and frame is not None and frame.seq != prev_seq:
                 self.grid_map.integrate_surface_patch(
                     pose.x_m,
                     pose.y_m,
@@ -490,8 +519,11 @@ class ExplorePilotService:
                     frame.cls_grid,
                     roughness_mm=frame.roughness_mm,
                 )
+                prev_seq = frame.seq
+
+            if prev_seq != self._last_integrated_seq:
                 with self._lock:
-                    self._last_integrated_seq = frame.seq
+                    self._last_integrated_seq = prev_seq
 
             plan_grid = self.grid_map.build_planning_grid()
             stats = self.grid_map.compute_stats()
@@ -528,6 +560,8 @@ class ExplorePilotService:
 
                 pose_ok = self.pose_tracker.is_fresh(now, max_age_s=0.8)
                 lidar_ok = obs_m >= 0.0
+                if lidar_ok:
+                    self._lidar_wait_since_ts = None
                 oow_ok = (not self.require_oow) or (self._oow_tcp_ok and self._oow_zmq_ok)
 
                 if not pose_ok or not lidar_ok or not oow_ok:
@@ -536,7 +570,10 @@ class ExplorePilotService:
                     if not pose_ok:
                         self._nav_info = "Čekám na LOCAL_ODOM / LIDAR_ODO"
                     elif not lidar_ok:
-                        self._nav_info = "Čekám na data LiDARu (SURFACE/DISTANCE)"
+                        if self._lidar_wait_since_ts is None:
+                            self._lidar_wait_since_ts = now
+                        wait_s = int(now - self._lidar_wait_since_ts)
+                        self._nav_info = f"Rozbíhám LiDAR ({wait_s} s, čekám na 1. sken)"
                     else:
                         self._nav_info = "Čekám na OOW povolení"
                 else:

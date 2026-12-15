@@ -80,6 +80,9 @@ class ExploreMotionController:
         self._escape_turn_accum_rad: float = 0.0
         self._escape_prev_yaw_rad: Optional[float] = None
         self._escape_turn_dir: float = 1.0
+        self._last_escape_dir: float = -1.0
+        self._last_escape_ts: float = -1e9
+        self._escape_return_state: str = NAV_EXPLORING
 
         # Omezení zrychlení
         self._last_v_cms = 0.0
@@ -99,6 +102,9 @@ class ExploreMotionController:
         self._turn_blocked_since_ts = None
         self._escape_turn_accum_rad = 0.0
         self._escape_prev_yaw_rad = None
+        self._last_escape_dir = -1.0
+        self._last_escape_ts = -1e9
+        self._escape_return_state = NAV_EXPLORING
         self._last_v_cms = 0.0
         self._last_w_cms = 0.0
         if self.scan_on_start:
@@ -189,14 +195,25 @@ class ExploreMotionController:
                 return px, py
         return path_xy[-1]
 
+    @staticmethod
+    def _adaptive_lookahead_m(pose: ExplorePose, plan_grid: Optional[PlanningGrid]) -> float:
+        if plan_grid is None:
+            return 0.60
+        ix, iy = plan_grid.world_to_idx(pose.x_m, pose.y_m)
+        if not plan_grid.in_bounds(ix, iy):
+            return 0.60
+        clr = float(plan_grid.dist_m[ix, iy])
+        return max(0.50, min(0.95, 0.45 + 0.35 * clr))
+
     def _follow_path_cmd(
         self,
         pose: ExplorePose,
         path_xy: List[Tuple[float, float]],
         goal_dist_m: float,
         max_spd_cms: float,
+        lookahead_m: float = 0.65,
     ) -> Tuple[float, float]:
-        lx, ly = self._pick_lookahead_point(path_xy, pose.x_m, pose.y_m, lookahead_m=1.0)
+        lx, ly = self._pick_lookahead_point(path_xy, pose.x_m, pose.y_m, lookahead_m=lookahead_m)
         target_yaw = math.atan2(ly - pose.y_m, lx - pose.x_m)
         yaw_err = wrap_pi(target_yaw - pose.yaw_rad)
 
@@ -213,12 +230,54 @@ class ExploreMotionController:
         w_rad_s = max(-0.85, min(0.85, 1.45 * yaw_err))
         return v_cms, w_rad_s
 
-    def _enter_escape(self, now: float, pose: ExplorePose, turn_dir: float) -> None:
+    def _choose_escape_dir(
+        self,
+        pose: ExplorePose,
+        plan_grid: Optional[PlanningGrid],
+        now: float,
+    ) -> float:
+        """Vybere směr únikového otočení: při opakovaném pokusu střídá strany, jinak volí volnější stranu v C-space."""
+        if now - self._last_escape_ts < 15.0:
+            return -self._last_escape_dir
+
+        if plan_grid is not None:
+            left_score = 0.0
+            right_score = 0.0
+            for sign, deg_list in ((1.0, (45.0, 75.0, 105.0)), (-1.0, (-45.0, -75.0, -105.0))):
+                acc = 0.0
+                for deg in deg_list:
+                    ang = pose.yaw_rad + math.radians(deg)
+                    ca, sa = math.cos(ang), math.sin(ang)
+                    for r in (0.6, 0.9, 1.2):
+                        ix, iy = plan_grid.world_to_idx(pose.x_m + r * ca, pose.y_m + r * sa)
+                        if plan_grid.in_bounds(ix, iy):
+                            acc += float(plan_grid.dist_m[ix, iy])
+                if sign > 0.0:
+                    left_score = acc
+                else:
+                    right_score = acc
+            if left_score > right_score + 0.15:
+                return 1.0
+            if right_score > left_score + 0.15:
+                return -1.0
+
+        return -self._last_escape_dir
+
+    def _enter_escape(
+        self,
+        now: float,
+        pose: ExplorePose,
+        turn_dir: float,
+        return_state: str = NAV_EXPLORING,
+    ) -> None:
         self.nav_state = NAV_ESCAPE
         self._escape_start_ts = now
         self._escape_turn_accum_rad = 0.0
         self._escape_prev_yaw_rad = pose.yaw_rad
         self._escape_turn_dir = turn_dir
+        self._last_escape_dir = turn_dir
+        self._last_escape_ts = now
+        self._escape_return_state = return_state
         self.nav_info = "Únik otočením na místě"
 
     def _apply_safety_guards(
@@ -309,7 +368,7 @@ class ExploreMotionController:
                 self._blocked_since_ts = None
                 self._turn_blocked_since_ts = None
                 self._escape_prev_yaw_rad = None
-                self.nav_state = NAV_EXPLORING
+                self.nav_state = self._escape_return_state
                 self.nav_info = "Otočka úniku dokončena"
                 event = "FORCE_REPLAN"
             else:
@@ -332,22 +391,50 @@ class ExploreMotionController:
                 return ControlOutput(l, r, 0.0, self.nav_state, self.nav_info, event="FINISHED")
 
             path = home_path if (home_path and len(home_path) > 0) else [(0.0, 0.0)]
+            la_m = self._adaptive_lookahead_m(pose, plan_grid)
+            lx, ly = self._pick_lookahead_point(path, pose.x_m, pose.y_m, lookahead_m=la_m)
+            err = wrap_pi(math.atan2(ly - pose.y_m, lx - pose.x_m) - pose.yaw_rad)
             if obstacle_m > 0.0 and obstacle_m <= self.STOP_DISTANCE_M:
-                if self._blocked_since_ts is None:
-                    self._blocked_since_ts = now
-                elif now - self._blocked_since_ts > 5.0:
-                    self._enter_escape(now, pose, turn_dir=1.0)
-                    v_fwd_cms = 0.0
-                    w_rad_s = 0.0
+                if abs(err) > math.radians(10.0):
+                    self._blocked_since_ts = None
+                    if self._turn_blocked_since_ts is None:
+                        self._turn_blocked_since_ts = now
+                    if now - self._turn_blocked_since_ts > 12.0:
+                        self._enter_escape(
+                            now,
+                            pose,
+                            turn_dir=self._choose_escape_dir(pose, plan_grid, now),
+                            return_state=NAV_RETURNING_HOME,
+                        )
+                        v_fwd_cms = 0.0
+                        w_rad_s = 0.0
+                    else:
+                        v_fwd_cms = 0.0
+                        w_rad_s = math.copysign(min(0.60, max(0.30, abs(err) * 0.9)), err)
+                        self.nav_info = f"Natáčím na cestu domů (překážka {obstacle_m:.2f} m)"
                 else:
-                    # Natáčení směrem k domovu při zachování v = 0
-                    goal_yaw = math.atan2(-pose.y_m, -pose.x_m)
-                    err = wrap_pi(goal_yaw - pose.yaw_rad)
-                    w_rad_s = math.copysign(0.40, err) if abs(err) > 0.15 else 0.0
-                    self.nav_info = f"Překážka při návratu ({obstacle_m:.2f} m)"
+                    self._turn_blocked_since_ts = None
+                    if self._blocked_since_ts is None:
+                        self._blocked_since_ts = now
+                    if now - self._blocked_since_ts > 3.0:
+                        self._enter_escape(
+                            now,
+                            pose,
+                            turn_dir=self._choose_escape_dir(pose, plan_grid, now),
+                            return_state=NAV_RETURNING_HOME,
+                        )
+                        v_fwd_cms = 0.0
+                        w_rad_s = 0.0
+                    else:
+                        v_fwd_cms = 0.0
+                        w_rad_s = 0.0
+                        self.nav_info = f"Překážka při návratu ({obstacle_m:.2f} m)"
             else:
                 self._blocked_since_ts = None
-                v_fwd_cms, w_rad_s = self._follow_path_cmd(pose, path, home_dist, self.max_speed_cms * 0.85)
+                self._turn_blocked_since_ts = None
+                v_fwd_cms, w_rad_s = self._follow_path_cmd(
+                    pose, path, home_dist, self.max_speed_cms * 0.85, lookahead_m=la_m
+                )
                 self.nav_info = f"Návrat na start ({home_dist:.1f} m)"
 
             v_fwd_cms, w_rad_s, em = self._apply_safety_guards(pose, v_fwd_cms, w_rad_s, obstacle_m)
@@ -421,18 +508,19 @@ class ExploreMotionController:
             return ControlOutput(l, r, 0.0, self.nav_state, self.nav_info)
 
         path = target.path_xy if target.path_xy else [(target.viewpoint_x, target.viewpoint_y)]
-        lx, ly = self._pick_lookahead_point(path, pose.x_m, pose.y_m, lookahead_m=1.0)
+        la_m = self._adaptive_lookahead_m(pose, plan_grid)
+        lx, ly = self._pick_lookahead_point(path, pose.x_m, pose.y_m, lookahead_m=la_m)
         yaw_err = wrap_pi(math.atan2(ly - pose.y_m, lx - pose.x_m) - pose.yaw_rad)
 
         # Kontrola blokování vpřed
         if obstacle_m > 0.0 and obstacle_m <= self.STOP_DISTANCE_M + 0.05:
-            if abs(yaw_err) > math.radians(25.0):
+            if abs(yaw_err) > math.radians(10.0):
                 # Během otáčení na volnou trasu nespouštíme dopředný timer _blocked_since_ts
                 self._blocked_since_ts = None
                 if self._turn_blocked_since_ts is None:
                     self._turn_blocked_since_ts = now
                 if now - self._turn_blocked_since_ts > 12.0:
-                    self._enter_escape(now, pose, turn_dir=(1.0 if (int(now) % 2 == 0) else -1.0))
+                    self._enter_escape(now, pose, turn_dir=self._choose_escape_dir(pose, plan_grid, now))
                     v_fwd_cms = 0.0
                     w_rad_s = 0.0
                 else:
@@ -447,15 +535,15 @@ class ExploreMotionController:
                 self.nav_state = NAV_AVOIDING
                 self.nav_info = f"Překážka {obstacle_m:.2f} m, přeplánovávám"
                 event = "FORCE_REPLAN"
-                if now - self._blocked_since_ts > 5.0:
-                    self._enter_escape(now, pose, turn_dir=(1.0 if (int(now) % 2 == 0) else -1.0))
+                if now - self._blocked_since_ts > 3.0:
+                    self._enter_escape(now, pose, turn_dir=self._choose_escape_dir(pose, plan_grid, now))
                     v_fwd_cms = 0.0
                     w_rad_s = 0.0
         else:
             self._blocked_since_ts = None
             self._turn_blocked_since_ts = None
             self.nav_state = NAV_EXPLORING
-            v_fwd_cms, w_rad_s = self._follow_path_cmd(pose, path, vp_dist, self.max_speed_cms)
+            v_fwd_cms, w_rad_s = self._follow_path_cmd(pose, path, vp_dist, self.max_speed_cms, lookahead_m=la_m)
             self.nav_info = (
                 f"Průzkum frontieru ({vp_dist:.1f} m, zbývá {frontiers_remaining} shluků)"
             )

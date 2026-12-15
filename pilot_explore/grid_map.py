@@ -247,7 +247,7 @@ class TraversabilityGridMap:
         if np.any(m_obs):
             u_obs = np.unique(flat_idx[m_obs])
             uox, uoy = u_obs // self.N, u_obs % self.N
-            self.log_odds_3d[uox, uoy] = np.clip(self.log_odds_3d[uox, uoy] + 1.15, -4.0, 4.0)
+            self.log_odds_3d[uox, uoy] = np.clip(self.log_odds_3d[uox, uoy] + 0.65, -4.0, 4.0)
             self._reclassify_cells(uox, uoy)
 
         self.frames_integrated += 1
@@ -265,8 +265,9 @@ class TraversabilityGridMap:
         rc = self.roughness_cost[ux, uy]
         within = self.within_limit_10[ux, uy]
 
-        new_state = np.full(ux.shape, STATE_FREE, dtype=np.uint8)
-        new_state[rc >= 25] = STATE_ROUGH
+        cur_state = self.cell_state[ux, uy]
+        new_state = np.where((cur_state == STATE_UNKNOWN) & (lt >= -0.05), STATE_UNKNOWN, STATE_FREE).astype(np.uint8)
+        new_state[(new_state == STATE_FREE) & (rc >= 25)] = STATE_ROUGH
         new_state[lt >= 0.65] = STATE_TERRAIN_HAZARD
         new_state[l3 >= 0.85] = STATE_OBSTACLE_3D
         new_state[~within & (l3 < 0.85) & (lt < 0.65)] = STATE_OUTSIDE_LIMIT

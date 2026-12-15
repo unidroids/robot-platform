@@ -206,7 +206,8 @@ class TestTraversabilityGridMap(unittest.TestCase):
                 else:
                     cls_grid[ix, iy] = CellClass.SMOOTH
 
-        gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid)
+        for _ in range(2):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid)
         # Body mimo patch zůstávají UNKNOWN
         ix_far, iy_far = gmap.world_to_idx_10(-4.0, -4.0)
         self.assertEqual(int(gmap.cell_state[ix_far, iy_far]), STATE_UNKNOWN)
@@ -227,7 +228,8 @@ class TestTraversabilityGridMap(unittest.TestCase):
                     cls_grid[ix, iy] = CellClass.OBSTACLE
                 else:
                     cls_grid[ix, iy] = CellClass.SMOOTH
-        gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid)
+        for _ in range(2):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid)
         paths = gmap.save_outputs(Path(self.tmp_dir), [(0.0, 0.0), (0.5, 0.0)])
         for key in ("npz", "polygon", "preview", "summary"):
             self.assertTrue(os.path.exists(paths[key]))
@@ -246,7 +248,7 @@ class TestTraversabilityGridMap(unittest.TestCase):
             )
 
         # 1) Ground at r=3.2 m stays UNKNOWN (> max_ground_range_m=2.5),
-        #    while OBSTACLE at r=4.2 m becomes STATE_OBSTACLE_3D.
+        #    while OBSTACLE at r=4.2 m stays UNKNOWN on 1st frame and becomes STATE_OBSTACLE_3D on 2nd frame.
         #    ROUGH at r=2.3 m (between 2.0 and 2.5 m) becomes STATE_FREE; at r=1.4 m becomes STATE_ROUGH.
         cls_grid, rough_mm = make_patch()
         ix_obs, iy0 = 60 + 42, 60      # x = +4.25 m, y = +0.05 m
@@ -261,10 +263,13 @@ class TestTraversabilityGridMap(unittest.TestCase):
         rough_mm[ix_near_r, iy0] = 50
 
         gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid, roughness_mm=rough_mm)
-        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(4.25, 0.05)]), STATE_OBSTACLE_3D)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(4.25, 0.05)]), STATE_UNKNOWN)
         self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(3.25, 0.05)]), STATE_UNKNOWN)
         self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(2.35, 0.05)]), STATE_FREE)
         self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(1.45, 0.05)]), STATE_ROUGH)
+
+        gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid, roughness_mm=rough_mm)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(4.25, 0.05)]), STATE_OBSTACLE_3D)
 
         # 2) Close SMOOTH at (1.05, 0.05) from (0, 0) [r=1.05 m] -> later far ROUGH from (-0.8, 0) [r=1.85 m] must NOT overwrite!
         cls_a, rough_a = make_patch()
@@ -334,6 +339,22 @@ class TestMotionController(unittest.TestCase):
         self.assertEqual(v_geo, 0.0)
         self.assertTrue(em_geo)
         self.assertNotEqual(w_geo, 0.0)
+
+        # Adaptivní lookahead: v úzkém koridoru ~0.55-0.65 m, na volné ploše 0.95 m
+        gmap_la = TraversabilityGridMap(radius_m=8.0, cell_size_m=0.10, pad_m=2.0)
+        plan_open = gmap_la.build_planning_grid(hard_radius_m=0.36)
+        self.assertAlmostEqual(ctrl._adaptive_lookahead_m(pose, plan_open), 0.95, places=3)
+        cls_narrow = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(45, 76):
+            for iy in range(45, 76):
+                yb = -6.0 + (iy + 0.5) * 0.10
+                cls_narrow[ix, iy] = CellClass.OBSTACLE if abs(yb) >= 0.45 else CellClass.SMOOTH
+        for _ in range(2):
+            gmap_la.integrate_surface_patch(0.0, 0.0, 0.0, cls_narrow)
+        plan_narrow = gmap_la.build_planning_grid(hard_radius_m=0.36)
+        la_narrow = ctrl._adaptive_lookahead_m(pose, plan_narrow)
+        self.assertGreaterEqual(la_narrow, 0.50)
+        self.assertLessEqual(la_narrow, 0.70)
 
 
 class TestExploreEndToEndSimulation(unittest.TestCase):
@@ -718,6 +739,74 @@ class TestPilotExploreRegressions(unittest.TestCase):
                 break
         self.assertTrue(saw_turn)
         self.assertTrue(exited)
+
+    def test_corridor_10deg_alignment_smart_escape_and_home_turn(self):
+        # 1) Práh 10° v úzkém koridoru: při odchylce 18° a překážce 0.20 m se robot dotočí v EXPLORING (nezmrzne v AVOIDING)
+        gmap = TraversabilityGridMap(radius_m=10.0, cell_size_m=0.10, pad_m=2.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+        plan = gmap.build_planning_grid(hard_radius_m=0.36)
+
+        ctrl = ExploreMotionController(radius_m=10.0, scan_on_start=False)
+        ctrl.start()
+        pose = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+        tgt_18 = FrontierTarget(
+            cluster_id=0,
+            viewpoint_x=1.0,
+            viewpoint_y=0.325,
+            viewpoint_yaw_rad=math.atan2(0.325, 1.0),
+            frontier_x=1.5,
+            frontier_y=0.45,
+            gain_cells=5,
+            path_dist_m=1.05,
+            path_xy=[(1.0, 0.325)],
+            is_boundary=False,
+            score=1.0,
+        )
+        out = ctrl.step(1.0, pose, obstacle_m=0.20, target=tgt_18, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        self.assertEqual(out.nav_state, NAV_EXPLORING)
+        self.assertAlmostEqual(out.left_cms + out.right_cms, 0.0, places=3)
+        self.assertGreater(out.right_cms, out.left_cms)
+
+        # 2) Chytrý výběr směru ESCAPE: zeď vlevo (+Y) -> vybere CW (-1.0) k volnější pravé straně;
+        #    opakovaný ESCAPE do 15 s pak směr automaticky vystřídá na +1.0
+        gmap_w = TraversabilityGridMap(radius_m=10.0, cell_size_m=0.10, pad_m=2.0)
+        gmap_w.mark_robot_footprint_free(0.0, 0.0)
+        cls_grid = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(45, 80):  # x in [-1.5, +2.0]
+            for iy in range(40, 80):  # y in [-2.0, +2.0]
+                yb = -6.0 + (iy + 0.5) * 0.10
+                if 0.40 <= yb <= 0.90:
+                    cls_grid[ix, iy] = CellClass.OBSTACLE
+                else:
+                    cls_grid[ix, iy] = CellClass.SMOOTH
+        for _ in range(4):
+            gmap_w.integrate_surface_patch(0.0, 0.0, 0.0, cls_grid)
+        plan_w = gmap_w.build_planning_grid(hard_radius_m=0.36)
+
+        self.assertEqual(ctrl._choose_escape_dir(pose, plan_w, now=100.0), -1.0)
+        ctrl._enter_escape(100.0, pose, -1.0)
+        self.assertEqual(ctrl._choose_escape_dir(pose, plan_w, now=106.0), 1.0)
+
+        # 3) RETURNING_HOME: otáčení přes obs_m=0.15 k trase domů po dobu 6 s nesmí spustit ESCAPE,
+        #    a případný ESCAPE z RETURNING_HOME se po dokončení musí vrátit do RETURNING_HOME
+        ctrl_h = ExploreMotionController(radius_m=10.0, scan_on_start=False)
+        ctrl_h.start()
+        ctrl_h.request_return_home()
+        pose_h = ExplorePose(x_m=-1.3, y_m=0.1, yaw_rad=math.radians(150.0), valid=True, ts_mono=1.0)
+        home_path = [(-1.3, 0.1), (-0.5, 0.0), (0.0, 0.0)]
+        for i in range(60):
+            t = 10.0 + 0.1 * i
+            out_h = ctrl_h.step(t, pose_h, obstacle_m=0.15, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan_w, frames_integrated=5)
+            self.assertEqual(out_h.nav_state, NAV_RETURNING_HOME)
+            self.assertAlmostEqual(out_h.left_cms + out_h.right_cms, 0.0, places=3)
+            self.assertGreater(out_h.left_cms, out_h.right_cms)
+
+        pose_h_aligned = ExplorePose(x_m=-1.3, y_m=0.1, yaw_rad=math.atan2(-0.1, 0.8), valid=True, ts_mono=20.0)
+        ctrl_h.step(20.0, pose_h_aligned, obstacle_m=0.15, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan_w, frames_integrated=5)
+        out_esc = ctrl_h.step(23.1, pose_h_aligned, obstacle_m=0.15, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan_w, frames_integrated=5)
+        self.assertEqual(out_esc.nav_state, NAV_ESCAPE)
+        out_back = ctrl_h.step(24.0, pose_h_aligned, obstacle_m=1.20, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan_w, frames_integrated=5)
+        self.assertEqual(out_back.nav_state, NAV_RETURNING_HOME)
 
 
 if __name__ == "__main__":

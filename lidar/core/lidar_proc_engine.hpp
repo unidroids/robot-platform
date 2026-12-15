@@ -145,6 +145,7 @@ public:
         surface_.reset();
         icp_.reset();
         sweep_slices_.clear();
+        sweep_leveled_.clear();
         sweep_start_s_ = -1.0;
         last_point_slice_s_ = -1.0;
         t_prev_ref_s_ = -1.0;
@@ -294,10 +295,10 @@ public:
 
         LeveledSlice leveled{};
         MotionDeskewer::levelSlice(slice, calib_, active_imu, leveled);
-        total_spikes_ += surface_.ingestSlice(leveled, true);
 
         if (sweep_start_s_ < 0.0) sweep_start_s_ = slice.t_start_s;
         sweep_slices_.push_back(slice);
+        sweep_leveled_.push_back(leveled);
 
         if ((slice.t_end_s - sweep_start_s_) < window_s_) {
             return false;
@@ -370,6 +371,31 @@ public:
 
         if (frame_idx_ > 0 && !zup_freeze) {
             surface_.warpByMotion(odo.delta_B);
+        }
+        const double dt_motion = (dt_step > 0.01 && dt_step < 0.5)
+                                     ? dt_step
+                                     : std::max(0.02, t_ref - t_win_start);
+        const Vec3d d_rot_win = logSO3(odo.delta_B.R);
+        const std::size_t n_lev = std::min(sweep_leveled_.size(), sweep_slices_.size());
+        for (std::size_t i = 0; i < n_lev; ++i) {
+            if (!zup_freeze && frame_idx_ > 0) {
+                const double t_s = 0.5 * (sweep_slices_[i].t_start_s + sweep_slices_[i].t_end_s);
+                const double frac = std::clamp((t_ref - t_s) / dt_motion, 0.0, 1.0);
+                const SE3d T_to_ref = SE3d{
+                    expSO3({0.0, 0.0, frac * d_rot_win.z}),
+                    {frac * odo.delta_B.t.x, frac * odo.delta_B.t.y, 0.0}}.inverse();
+                LeveledSlice shifted = sweep_leveled_[i];
+                for (uint32_t j = 0; j < shifted.point_num && j < 300u; ++j) {
+                    if (!shifted.slots[j].valid) continue;
+                    const double orig_z = shifted.slots[j].p_B_leveled.z;
+                    Vec3d p_ref = T_to_ref.transformPoint(shifted.slots[j].p_B_leveled);
+                    p_ref.z = orig_z;
+                    shifted.slots[j].p_B_leveled = p_ref;
+                }
+                total_spikes_ += surface_.ingestSlice(shifted, true);
+            } else {
+                total_spikes_ += surface_.ingestSlice(sweep_leveled_[i], !zup_freeze);
+            }
         }
         SurfaceFrameResult surf_res = surface_.finalizeFrame(calib_, total_spikes_);
         total_spikes_ = 0;
@@ -530,6 +556,7 @@ public:
         ++frame_idx_;
         t_prev_ref_s_ = t_ref;
         sweep_slices_.clear();
+        sweep_leveled_.clear();
         sweep_start_s_ = -1.0;
         return true;
     }
@@ -547,6 +574,7 @@ private:
     PointToPlaneIcp icp_{};
 
     std::vector<L2Slice> sweep_slices_;
+    std::vector<LeveledSlice> sweep_leveled_;
     double sweep_start_s_ = -1.0;
     double last_point_slice_s_ = -1.0;
     double t_prev_ref_s_ = -1.0;

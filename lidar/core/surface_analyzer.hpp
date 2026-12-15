@@ -115,7 +115,7 @@ public:
     void warpByMotion(const SE3d& delta_T) {
         std::array<SurfaceCell, kGridN * kGridN> next{};
         const SE3d inv_T = delta_T.inverse();
-        constexpr float kDecay = 0.88f;
+        constexpr float kDecay = 0.72f;
 
         for (int ix = 0; ix < kGridN; ++ix) {
             double ox = cellCenterX(ix);
@@ -286,14 +286,14 @@ public:
                 bool multi_pt = (k > 0 && std::fabs(pts[k - 1].p.z - p.z) < 0.18) ||
                                 (k + 1 < M && std::fabs(pts[k + 1].p.z - p.z) < 0.18);
                 if (multi_pt) {
-                    cell.obs_hits = std::min(4.0f, cell.obs_hits + 0.65f);
+                    cell.obs_hits = std::min(3.0f, cell.obs_hits + 0.65f);
                     cell.obs_max_z = std::max(cell.obs_max_z, static_cast<float>(p.z));
                     cell.obs_min_z = std::min(cell.obs_min_z, static_cast<float>(p.z));
                     if (rel_z > 0.40f && cell.ground_count > 1.0f) {
                         cell.overhang_hits = std::min(4.0f, cell.overhang_hits + 0.4f);
                     }
                 } else {
-                    cell.obs_hits = std::min(4.0f, cell.obs_hits + 0.35f);
+                    cell.obs_hits = std::min(3.0f, cell.obs_hits + 0.35f);
                 }
                 continue;
             }

@@ -365,6 +365,45 @@ void testSurfaceAnalyzer() {
     CHECK(sa.effectiveRoughnessM(ix_near, iy_mid) > 0.035f);
     CHECK(sa.cell(ix_far, iy_mid).cls == CellClass::SMOOTH);
     CHECK(sa.effectiveRoughnessM(ix_far, iy_mid) == 0.0f);
+
+    // 9. Thin wall sharpness across repeated rotations:
+    //    8 rotations (+3.5 deg x 4, then -3.5 deg x 4 back to yaw=0) with warpByMotion
+    //    must keep a planar wall at x = 2.0 m sharp (<= 30 cm along x at y = 0.05 m).
+    sa.reset();
+    double cur_yaw = 0.0;
+    const double step_d_yaw[9] = {0.0, 3.5, 3.5, 3.5, 3.5, -3.5, -3.5, -3.5, -3.5};
+    for (int step = 0; step < 9; ++step) {
+        const double dy = step_d_yaw[step] * kDegToRad;
+        if (step > 0) {
+            cur_yaw += dy;
+            SE3d dT = SE3d::identity();
+            dT.R = expSO3({0.0, 0.0, dy});
+            sa.warpByMotion(dT);
+        }
+        const double cy = std::cos(cur_yaw), sy = std::sin(cur_yaw);
+        for (int rep = 0; rep < 2; ++rep) {
+            LeveledSlice wall_rot;
+            wall_rot.point_num = 30;
+            for (uint32_t j = 0; j < wall_rot.point_num; ++j) {
+                const double wx = 2.0;
+                const double wy = -0.60 + static_cast<double>(j) * 0.04;
+                wall_rot.slots[j].valid = true;
+                // Transform world point (wx, wy, 0.80) into current body frame (yaw = cur_yaw)
+                wall_rot.slots[j].p_B_leveled = {cy * wx + sy * wy, -sy * wx + cy * wy, 0.80};
+            }
+            sa.ingestSlice(wall_rot, true);
+        }
+    }
+    sa.finalizeFrame(calib);
+    int sharp_obs_x = 0;
+    const int iy_wall = sa.coordToIdx(0.05);
+    for (int ix = sa.coordToIdx(1.55); ix <= sa.coordToIdx(2.45); ++ix) {
+        if (sa.cell(ix, iy_wall).cls == CellClass::OBSTACLE ||
+            sa.cell(ix, iy_wall).cls == CellClass::OVERHANG) {
+            ++sharp_obs_x;
+        }
+    }
+    CHECK(sharp_obs_x >= 1 && sharp_obs_x <= 3);
 }
 
 void testAnchorBlockStore() {

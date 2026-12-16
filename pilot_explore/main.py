@@ -44,7 +44,7 @@ async def oow_poller(service: ExplorePilotService, oow_port: int = OOW_PORT) -> 
             consec_err += 1
             if consec_err >= 2:
                 service.set_oow_tcp_ok(False)
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.5)
 
 
 def parse_start_args(rest: str) -> tuple[bool, dict | str]:

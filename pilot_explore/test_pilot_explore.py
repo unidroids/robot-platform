@@ -574,11 +574,16 @@ class TestPilotExploreRegressions(unittest.TestCase):
 
             ok2, _ = svc.start_service({"radius_m": 15.0, "require_oow": True})
             self.assertTrue(ok2)
+            # Nový START nesmí zdědit staré _oow_tcp_ok=True z předchozí mise
+            self.assertFalse(svc._oow_tcp_ok)
             svc.set_oow_tcp_ok(True)
             svc._handle_oow_zmq("PAUSE", topic="CMD")
             self.assertEqual(svc.state, "PAUSED")
             svc._handle_oow_zmq("STOP", topic="CMD")
             self.assertEqual(svc.state, "STOPPED")
+            self.assertIsNone(svc.logger)
+            # Opakované volání _export_outputs_once po nulování loggeru nesmí vyhodit chybu
+            svc._export_outputs_once()
 
             # DISTANCE v cm -> m a převod na vůli před předním nárazníkem (-0.23 m)
             self.assertAlmostEqual(svc._distance_cm_to_m(25.0), 0.25, places=4)

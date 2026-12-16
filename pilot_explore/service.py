@@ -207,6 +207,7 @@ class ExplorePilotService:
         self._nav_info = self.controller.nav_info
         self._current_speed_cms = 0.0
         self._lidar_wait_since_ts = None
+        self._oow_tcp_ok = False
         self._oow_zmq_ok = True
         self._force_replan_event.set()
 
@@ -317,10 +318,11 @@ class ExplorePilotService:
             self._outputs_saved = True
             traj = list(self._trajectory_xy)
             gmap = self.grid_map
+            run_dir = self.logger.run_dir
 
         try:
             gmap.save_outputs(
-                self.logger.run_dir,
+                run_dir,
                 traj,
                 summary_extra={
                     "final_state": self.state,
@@ -330,7 +332,7 @@ class ExplorePilotService:
                     "pose_y_m": round(self.pose_tracker.pose.y_m, 3),
                 },
             )
-            print(f"[PilotExplore] Výstupy mapy uloženy do: {self.logger.run_dir}")
+            print(f"[PilotExplore] Výstupy mapy uloženy do: {run_dir}")
         except Exception as e:
             print(f"[PilotExplore] Chyba při ukládání mapy: {e}")
 

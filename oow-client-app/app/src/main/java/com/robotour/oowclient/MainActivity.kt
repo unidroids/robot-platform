@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -138,8 +139,10 @@ class MainActivity : AppCompatActivity(), BleManager.BleCallback {
     private fun initListeners() {
         switchWatch.setOnCheckedChangeListener { _, isChecked ->
             if (isChecked) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 bleManager.startHeartbeat { getClientId() }
             } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 bleManager.stopHeartbeat()
             }
         }
@@ -372,6 +375,16 @@ class MainActivity : AppCompatActivity(), BleManager.BleCallback {
     override fun onGattRetry(status: Int, retryCount: Int) {
         runOnUiThread {
             tvStatus.text = getString(R.string.status_error_gatt_retry, status, retryCount)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (switchWatch.isChecked) {
+            switchWatch.isChecked = false
+        } else {
+            bleManager.stopHeartbeat()
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 

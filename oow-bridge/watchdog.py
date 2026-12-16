@@ -16,9 +16,15 @@ from mission_maraton_client import MissionMaratonClient
 from mission_explore_client import MissionExploreClient
 
 class OfficerWatchdog:
+    HEARTBEAT_TIMEOUT_S = 2.0
+    MIN_CONSECUTIVE_HEARTBEATS = 2
+    CONSECUTIVE_WINDOW_S = 1.2
+
     def __init__(self, logger, zmq_address="ipc:///tmp/robot-oow", fallback_address="tcp://127.0.0.1:5555"):
         self.logger = logger
         self.last_heartbeat = 0.0
+        self._consecutive_heartbeats = 0
+        self._active = False
         self.is_running = False
         self.ble_server = None
         self.logger_client = LoggerClient()
@@ -52,10 +58,19 @@ class OfficerWatchdog:
     async def emit_off(self):
         await self._send_zmq("STATUS", "OFF")
 
-    def update_heartbeat(self, client_id):
+    def update_heartbeat(self, client_id, now=None):
         if not self.is_running:
             return
-        self.last_heartbeat = time.time()
+        t = time.monotonic() if now is None else float(now)
+        if self.last_heartbeat > 0.0 and (t - self.last_heartbeat) >= self.HEARTBEAT_TIMEOUT_S:
+            self._active = False
+        if self.last_heartbeat > 0.0 and (t - self.last_heartbeat) <= self.CONSECUTIVE_WINDOW_S:
+            self._consecutive_heartbeats += 1
+        else:
+            self._consecutive_heartbeats = 1
+        self.last_heartbeat = t
+        if self._consecutive_heartbeats >= self.MIN_CONSECUTIVE_HEARTBEATS:
+            self._active = True
         self.logger.log_event(client_id, "HEARTBEAT")
 
     def handle_command(self, client_id, command):
@@ -112,10 +127,17 @@ class OfficerWatchdog:
         except Exception as e:
             print(f"[Watchdog][ERROR] Failed to execute poweroff: {e}")
 
-    def get_status(self):
-        if self.is_running and (time.time() - self.last_heartbeat) < 1.0:
-            return "ON"
-        return "OFF"
+    def get_status(self, now=None):
+        t = time.monotonic() if now is None else float(now)
+        if (
+            not self.is_running
+            or self.last_heartbeat <= 0.0
+            or (t - self.last_heartbeat) >= self.HEARTBEAT_TIMEOUT_S
+        ):
+            self._active = False
+            self._consecutive_heartbeats = 0
+            return "OFF"
+        return "ON" if self._active else "OFF"
 
     async def _send_zmq(self, topic, message):
         print(f"[Watchdog][DEBUG] ZMQ PUB -> {topic} {message}")

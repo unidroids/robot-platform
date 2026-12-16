@@ -353,7 +353,7 @@ class BleManager(
 
     fun startHeartbeat(provider: () -> String) {
         if (isHeartbeatActive) return
-        Log.d("BleManager", "Start Heartbeat (333ms)")
+        Log.d("BleManager", "Start Heartbeat (${Constants.HEARTBEAT_INTERVAL_MS}ms)")
         clientIdProvider = provider
         isHeartbeatActive = true
         handler.post(heartbeatRunnable)

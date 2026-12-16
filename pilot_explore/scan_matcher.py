@@ -56,16 +56,17 @@ class ScanToMapMatcher:
         loop_cooldown_after_snap_s: float = 3.0,
         min_local_traveled_m: float = 1.0,
         min_loop_traveled_m: float = 10.0,
-        min_local_frames: int = 8,
-        min_loop_frames: int = 50,
-        min_wall_age_local: int = 4,
-        min_wall_age_loop: int = 40,
+        min_local_frames: int = 65,
+        min_loop_frames: int = 90,
+        min_wall_age_local: int = 60,
+        min_wall_age_loop: int = 80,
         sigma_fine_m: float = 0.18,
         sigma_coarse_m: float = 0.25,
         inlier_dist_m: float = 0.18,
         local_blend_alpha: float = 0.35,
         max_local_step_m: float = 0.15,
         max_local_step_deg: float = 2.0,
+        max_wz_deg_s: float = 15.0,
     ) -> None:
         self.local_interval_s = float(local_interval_s)
         self.loop_interval_s = float(loop_interval_s)
@@ -82,6 +83,7 @@ class ScanToMapMatcher:
         self.local_blend_alpha = float(local_blend_alpha)
         self.max_local_step_m = float(max_local_step_m)
         self.max_local_step_rad = math.radians(float(max_local_step_deg))
+        self.max_wz_rad_s = math.radians(float(max_wz_deg_s))
 
         self._last_local_ts = -1e9
         self._last_loop_try_ts = -1e9
@@ -636,6 +638,15 @@ class ScanToMapMatcher:
         dx_p = w1 * p1 * float(v1[0]) + w2 * p2 * float(v2[0])
         dy_p = w1 * p1 * float(v1[1]) + w2 * p2 * float(v2[1])
         dyaw_p = w_yaw * raw_dyaw
+        if (
+            abs(raw_dx) >= 1.95
+            or abs(raw_dy) >= 1.95
+            or abs(raw_dyaw) >= math.radians(11.5)
+            or abs(dyaw_p) > math.radians(10.5)
+        ):
+            self._pending_loop_candidate = None
+            self._pending_skip_count = 0
+            return None, drift_suspected
 
         tx = pose_x + dx_p
         ty = pose_y + dy_p
@@ -980,7 +991,15 @@ class ScanToMapMatcher:
         cls_grid: np.ndarray,
         traveled_m: float,
         now: float,
+        wz_rad_s: float = 0.0,
     ) -> ScanMatchResult:
+        if abs(wz_rad_s) > self.max_wz_rad_s:
+            return ScanMatchResult(
+                corrected_x=pose_x,
+                corrected_y=pose_y,
+                corrected_yaw=pose_yaw,
+                reason="high_wz",
+            )
         cls_arr = np.asarray(cls_grid, dtype=np.uint8)
         lx, ly = self._extract_scan_wall_points(grid_map, cls_arr)
         if len(lx) == 0:

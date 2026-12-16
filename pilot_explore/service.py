@@ -517,6 +517,7 @@ class ExplorePilotService:
                 frame.cls_grid,
                 traveled_m=self.pose_tracker.traveled_m,
                 now=now,
+                wz_rad_s=self.pose_tracker.pose.wz_rad_s,
             )
             protect_old = mres.protect_old_walls
             if mres.accepted:

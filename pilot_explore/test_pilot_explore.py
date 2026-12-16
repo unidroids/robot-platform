@@ -939,6 +939,7 @@ class TestScanToMapLocalization(unittest.TestCase):
         theta_rad: float = 0.0,
         t_junction: bool = False,
         n_frames: int = 55,
+        age_pad_frames: int = 0,
     ) -> TraversabilityGridMap:
         gmap = TraversabilityGridMap(radius_m=22.0, cell_size_m=0.10, pad_m=4.0)
         gmap.mark_robot_footprint_free(0.0, 0.0)
@@ -952,6 +953,12 @@ class TestScanToMapLocalization(unittest.TestCase):
             ry = u * s
             cls_grid, _ = synthesize_surface_patch(rx, ry, theta_rad, obs_fn)
             gmap.integrate_surface_patch(rx, ry, theta_rad, cls_grid)
+        if age_pad_frames > 0:
+            cls_pad = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+            # Označíme vzdálené dummy ground buňky mimo chodbu, aby frames_integrated postoupilo dopředu
+            cls_pad[60, 60] = CellClass.SMOOTH
+            for _ in range(age_pad_frames):
+                gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_pad)
         return gmap
 
     def test_pose_tracker_se2_correction_preserves_traveled_and_rotates_motion(self):
@@ -989,7 +996,7 @@ class TestScanToMapLocalization(unittest.TestCase):
     def test_local_matcher_1d_corridor_observability_vs_2d_junction(self):
         # 1) Rovná chodba otočená o 35°: koriguje příčnou chybu + yaw, ale podélnou složku nechá na pokoji
         theta = math.radians(35.0)
-        gmap = self._build_corridor_map(theta_rad=theta, t_junction=False, n_frames=36)
+        gmap = self._build_corridor_map(theta_rad=theta, t_junction=False, n_frames=36, age_pad_frames=65)
         obs_fn = self._corridor_obs_fn(theta_rad=theta, t_junction=False)
 
         c = math.cos(theta)
@@ -1006,6 +1013,12 @@ class TestScanToMapLocalization(unittest.TestCase):
         pose_yaw = wrap_pi(theta + math.radians(3.2))
 
         matcher = ScanToMapMatcher()
+        res_spin = matcher.match(
+            gmap, pose_x, pose_y, pose_yaw, cls_grid, traveled_m=6.5, now=9.5, wz_rad_s=math.radians(30.0)
+        )
+        self.assertFalse(res_spin.accepted)
+        self.assertEqual(res_spin.reason, "high_wz")
+
         res = matcher.match(gmap, pose_x, pose_y, pose_yaw, cls_grid, traveled_m=6.5, now=10.0)
         self.assertTrue(res.accepted, f"Local match neuspěl: {res}")
         self.assertEqual(res.mode, "local")
@@ -1018,7 +1031,7 @@ class TestScanToMapLocalization(unittest.TestCase):
         self.assertLess(res.dyaw_rad, -math.radians(0.4))
 
         # 2) T-křižovatka u koncové stěny -> plná 2D pozorovatelnost
-        gmap_t = self._build_corridor_map(theta_rad=0.0, t_junction=True, n_frames=55)
+        gmap_t = self._build_corridor_map(theta_rad=0.0, t_junction=True, n_frames=55, age_pad_frames=65)
         obs_t = self._corridor_obs_fn(theta_rad=0.0, t_junction=True)
         cls_t, _ = synthesize_surface_patch(11.0, 0.0, 0.0, obs_t)
         matcher_t = ScanToMapMatcher()
@@ -1033,7 +1046,7 @@ class TestScanToMapLocalization(unittest.TestCase):
 
     def test_wide_loop_closure_hallway_return_and_t_junction(self):
         # 1) Scénář 01-30-46: návrat chodbou k (0, 0) s velkým driftem (+1.25 m stranou, +5.0° yaw)
-        gmap = self._build_corridor_map(theta_rad=0.0, t_junction=False, n_frames=60)
+        gmap = self._build_corridor_map(theta_rad=0.0, t_junction=False, n_frames=60, age_pad_frames=85)
         obs_fn = self._corridor_obs_fn(theta_rad=0.0, t_junction=False)
 
         # Robot jede zpět chodbou směrem k (0, 0) na skutečné poloze (5.5, 0.0, yaw=pi), ale odometrie je posunutá
@@ -1068,10 +1081,10 @@ class TestScanToMapLocalization(unittest.TestCase):
         # 2) Plný 2D loop-closure při návratu k T-křižovatce s 2D driftem (dx=+1.10, dy=+1.20, dyaw=+6°)
         gmap_t = self._build_corridor_map(theta_rad=0.0, t_junction=True, n_frames=60)
         obs_t = self._corridor_obs_fn(theta_rad=0.0, t_junction=True)
-        # Simulujeme, že robot po zmapování křižovatky odjel prozkoumat boční odbočku (45 snímků),
-        # takže stěny T-křižovatky mají věk >= 45 snímků (staré statické stěny)
+        # Simulujeme, že robot po zmapování křižovatky odjel prozkoumat boční odbočku (85 snímků),
+        # takže stěny T-křižovatky mají věk >= 85 snímků (staré statické stěny)
         cls_branch, _ = synthesize_surface_patch(13.5, 2.5, math.pi / 2.0, obs_t)
-        for _ in range(45):
+        for _ in range(85):
             gmap_t.integrate_surface_patch(13.5, 2.5, math.pi / 2.0, cls_branch)
         cls_tj, _ = synthesize_surface_patch(10.8, 0.0, 0.0, obs_t)
         matcher_t = ScanToMapMatcher()
@@ -1092,7 +1105,7 @@ class TestScanToMapLocalization(unittest.TestCase):
 
     def test_single_wall_never_false_snaps_and_old_walls_are_protected(self):
         # 1) Viditelná jen jedna stěna (y=+1.4) + v mapě obě stěny (y=±1.4): s velkým driftem nesmí 1D loop-closure přeskočit
-        gmap = self._build_corridor_map(theta_rad=0.0, t_junction=False, n_frames=55)
+        gmap = self._build_corridor_map(theta_rad=0.0, t_junction=False, n_frames=55, age_pad_frames=85)
 
         def single_wall_obs(wx: float, wy: float) -> bool:
             return -2.0 <= wx <= 18.0 and (1.35 <= wy <= 1.75)

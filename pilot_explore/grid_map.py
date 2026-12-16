@@ -108,6 +108,7 @@ class TraversabilityGridMap:
         self._patch_lx = lx
         self._patch_ly = ly
         self._patch_lr = np.hypot(lx, ly)
+        self._patch_ang = np.arctan2(ly, lx)
 
         self.frames_integrated = 0
 
@@ -142,6 +143,70 @@ class TraversabilityGridMap:
         sub_rc[apply_m] = 0
         sub_rr[apply_m] = 0.0
 
+    def _carve_dynamic_obstacles(
+        self,
+        pose_x: float,
+        pose_y: float,
+        pose_yaw_rad: float,
+        cls_arr: np.ndarray,
+    ) -> None:
+        """
+        Prostřelí 2D paprsky k platným vzdálenějším dopadům (až 5,8 m) a sníží `log_odds_3d`
+        dřívějším `STATE_OBSTACLE_3D` buňkám před dopadem (mazání lidí / mobilních překážek).
+        Prázdné úseky bez odrazu (`UNKNOWN`) se nikdy neoznačují jako `FREE`.
+        """
+        valid_hits = (
+            (cls_arr == CellClass.OBSTACLE)
+            | (cls_arr == CellClass.OVERHANG)
+            | (cls_arr == CellClass.SMOOTH)
+            | (cls_arr == CellClass.MEDIUM)
+            | (cls_arr == CellClass.ROUGH)
+        )
+        if not np.any(valid_hits):
+            return
+
+        two_pi = 2.0 * math.pi
+        inv_bin = 360.0 / two_pi
+        b_all = np.floor((self._patch_ang[valid_hits] + pose_yaw_rad + math.pi) * inv_bin).astype(np.int32) % 360
+        ray_max_r = np.zeros(360, dtype=np.float32)
+        np.maximum.at(ray_max_r, b_all, self._patch_lr[valid_hits])
+
+        obs_min_r = np.full(360, np.inf, dtype=np.float32)
+        obs_mask = (cls_arr == CellClass.OBSTACLE) | (cls_arr == CellClass.OVERHANG)
+        if np.any(obs_mask):
+            b_obs = np.floor((self._patch_ang[obs_mask] + pose_yaw_rad + math.pi) * inv_bin).astype(np.int32) % 360
+            np.minimum.at(obs_min_r, b_obs, self._patch_lr[obs_mask])
+        obs_min_safe = np.minimum(obs_min_r, np.minimum(np.roll(obs_min_r, 1), np.roll(obs_min_r, -1)))
+        carve_limit = np.minimum(ray_max_r, obs_min_safe) - 0.30
+
+        ix0, iy0 = self.world_to_idx_10(pose_x, pose_y)
+        r_cells = int(math.ceil(6.2 / self.cell_size_m))
+        x_lo = max(0, ix0 - r_cells)
+        x_hi = min(self.N, ix0 + r_cells + 1)
+        y_lo = max(0, iy0 - r_cells)
+        y_hi = min(self.N, iy0 + r_cells + 1)
+        if x_lo >= x_hi or y_lo >= y_hi:
+            return
+
+        sub_state = self.cell_state[x_lo:x_hi, y_lo:y_hi]
+        ox_rel, oy_rel = np.where(sub_state == STATE_OBSTACLE_3D)
+        if len(ox_rel) == 0:
+            return
+
+        cx = (x_lo + ox_rel).astype(np.int32)
+        cy = (y_lo + oy_rel).astype(np.int32)
+        dx = self.origin_x + (cx.astype(np.float32) + 0.5) * self.cell_size_m - float(pose_x)
+        dy = self.origin_y + (cy.astype(np.float32) + 0.5) * self.cell_size_m - float(pose_y)
+        r_c = np.hypot(dx, dy)
+        b_c = np.floor((np.arctan2(dy, dx) + math.pi) * inv_bin).astype(np.int32) % 360
+
+        carve_m = (r_c >= 0.45) & (r_c <= carve_limit[b_c])
+        if np.any(carve_m):
+            ccx = cx[carve_m]
+            ccy = cy[carve_m]
+            self.log_odds_3d[ccx, ccy] = np.maximum(-1.5, self.log_odds_3d[ccx, ccy] - 0.75)
+            self._reclassify_cells(ccx, ccy)
+
     def integrate_surface_patch(
         self,
         pose_x: float,
@@ -157,6 +222,7 @@ class TraversabilityGridMap:
         Buňky `UNKNOWN` (0) se ignorují (striktní pravidlo potvrzení země).
         """
         cls_arr = np.asarray(cls_grid, dtype=np.uint8)
+        self._carve_dynamic_obstacles(pose_x, pose_y, pose_yaw_rad, cls_arr)
         valid_mask = cls_arr != CellClass.UNKNOWN
         if not np.any(valid_mask):
             return
@@ -245,10 +311,21 @@ class TraversabilityGridMap:
             self._reclassify_cells(uhx, uhy)
 
         if np.any(m_obs):
-            u_obs = np.unique(flat_idx[m_obs])
-            uox, uoy = u_obs // self.N, u_obs % self.N
-            self.log_odds_3d[uox, uoy] = np.clip(self.log_odds_3d[uox, uoy] + 0.65, -4.0, 4.0)
-            self._reclassify_cells(uox, uoy)
+            obs_idx = flat_idx[m_obs]
+            obs_lr = lr[m_obs]
+            far_m = obs_lr > 2.8
+            near_m = ~far_m
+            if np.any(far_m):
+                u_far = np.unique(obs_idx[far_m])
+                ufx, ufy = u_far // self.N, u_far % self.N
+                cur_l3 = self.log_odds_3d[ufx, ufy]
+                self.log_odds_3d[ufx, ufy] = np.where(cur_l3 < 1.8, np.minimum(1.8, cur_l3 + 0.50), cur_l3)
+                self._reclassify_cells(ufx, ufy)
+            if np.any(near_m):
+                u_near = np.unique(obs_idx[near_m])
+                unx, uny = u_near // self.N, u_near % self.N
+                self.log_odds_3d[unx, uny] = np.clip(self.log_odds_3d[unx, uny] + 0.65, -4.0, 4.0)
+                self._reclassify_cells(unx, uny)
 
         self.frames_integrated += 1
 
@@ -265,8 +342,7 @@ class TraversabilityGridMap:
         rc = self.roughness_cost[ux, uy]
         within = self.within_limit_10[ux, uy]
 
-        cur_state = self.cell_state[ux, uy]
-        new_state = np.where((cur_state == STATE_UNKNOWN) & (lt >= -0.05), STATE_UNKNOWN, STATE_FREE).astype(np.uint8)
+        new_state = np.where(lt >= -0.05, STATE_UNKNOWN, STATE_FREE).astype(np.uint8)
         new_state[(new_state == STATE_FREE) & (rc >= 25)] = STATE_ROUGH
         new_state[lt >= 0.65] = STATE_TERRAIN_HAZARD
         new_state[l3 >= 0.85] = STATE_OBSTACLE_3D

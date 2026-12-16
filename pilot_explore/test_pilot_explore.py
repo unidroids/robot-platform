@@ -625,9 +625,13 @@ class TestPilotExploreRegressions(unittest.TestCase):
         ctrl = ExploreMotionController(radius_m=8.0, scan_on_start=False)
         ctrl.start()
         pose = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+        # 3.0 s hystereze při frontiers_remaining == 0 -> nejprve čeká s FORCE_REPLAN, po >= 3.0 s jde do RETURNING_HOME
         out1 = ctrl.step(1.0, pose, obstacle_m=2.0, target=None, frontiers_remaining=0, home_path=[], plan_grid=plan, frames_integrated=4)
-        self.assertEqual(out1.nav_state, NAV_RETURNING_HOME)
-        out2 = ctrl.step(1.1, pose, obstacle_m=2.0, target=None, frontiers_remaining=0, home_path=[], plan_grid=plan, frames_integrated=4)
+        self.assertEqual(out1.nav_state, NAV_EXPLORING)
+        self.assertEqual(out1.event, "FORCE_REPLAN")
+        out_rh = ctrl.step(4.1, pose, obstacle_m=2.0, target=None, frontiers_remaining=0, home_path=[], plan_grid=plan, frames_integrated=4)
+        self.assertEqual(out_rh.nav_state, NAV_RETURNING_HOME)
+        out2 = ctrl.step(4.2, pose, obstacle_m=2.0, target=None, frontiers_remaining=0, home_path=[], plan_grid=plan, frames_integrated=4)
         self.assertEqual(out2.nav_state, NAV_FINISHED)
 
         # Záložní timeout i kdyby frontiers_remaining zůstalo > 0 bez cíle
@@ -801,17 +805,108 @@ class TestPilotExploreRegressions(unittest.TestCase):
         home_path = [(-1.3, 0.1), (-0.5, 0.0), (0.0, 0.0)]
         for i in range(60):
             t = 10.0 + 0.1 * i
-            out_h = ctrl_h.step(t, pose_h, obstacle_m=0.15, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan_w, frames_integrated=5)
+            out_h = ctrl_h.step(t, pose_h, obstacle_m=0.15, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan, frames_integrated=5)
             self.assertEqual(out_h.nav_state, NAV_RETURNING_HOME)
             self.assertAlmostEqual(out_h.left_cms + out_h.right_cms, 0.0, places=3)
             self.assertGreater(out_h.left_cms, out_h.right_cms)
 
         pose_h_aligned = ExplorePose(x_m=-1.3, y_m=0.1, yaw_rad=math.atan2(-0.1, 0.8), valid=True, ts_mono=20.0)
-        ctrl_h.step(20.0, pose_h_aligned, obstacle_m=0.15, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan_w, frames_integrated=5)
-        out_esc = ctrl_h.step(23.1, pose_h_aligned, obstacle_m=0.15, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan_w, frames_integrated=5)
+        ctrl_h.step(20.0, pose_h_aligned, obstacle_m=0.15, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan, frames_integrated=5)
+        out_esc = ctrl_h.step(23.1, pose_h_aligned, obstacle_m=0.15, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan, frames_integrated=5)
         self.assertEqual(out_esc.nav_state, NAV_ESCAPE)
-        out_back = ctrl_h.step(24.0, pose_h_aligned, obstacle_m=1.20, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan_w, frames_integrated=5)
+        out_back = ctrl_h.step(24.0, pose_h_aligned, obstacle_m=1.20, target=None, frontiers_remaining=0, home_path=home_path, plan_grid=plan, frames_integrated=5)
         self.assertEqual(out_back.nav_state, NAV_RETURNING_HOME)
+
+    def test_ray_carving_clears_dynamic_walker_and_protects_static_wall(self):
+        gmap = TraversabilityGridMap(radius_m=10.0, cell_size_m=0.10, pad_m=2.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+
+        # Podlaha pod x=1.6 m nejprve potvrzená jako FREE
+        cls_g = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(74, 80):  # x in [1.4, 2.0]
+            for iy in range(58, 63):  # y in [-0.2, +0.3]
+                cls_g[ix, iy] = CellClass.SMOOTH
+        gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_g)
+        self.assertEqual(int(gmap.cell_state[gmap.world_to_idx_10(1.65, 0.05)]), STATE_FREE)
+
+        # 1) Chodec na x=3.55 m (> 2.8 m) po 4 snímcích + chodec na x=1.65 m + tenký statický sloup na (2.05, 0.85)
+        cls_w = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_w[60 + 35, 60] = CellClass.OBSTACLE  # walker at (3.55, 0.05)
+        cls_w[60 + 16, 60] = CellClass.OBSTACLE  # walker at (1.65, 0.05)
+        cls_w[60 + 20, 60 + 8] = CellClass.OBSTACLE  # static pole at (2.05, 0.85)
+        for _ in range(4):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_w)
+
+        w35 = gmap.world_to_idx_10(3.55, 0.05)
+        w16 = gmap.world_to_idx_10(1.65, 0.05)
+        pole = gmap.world_to_idx_10(2.05, 0.85)
+        self.assertEqual(int(gmap.cell_state[w35]), STATE_OBSTACLE_3D)
+        self.assertLessEqual(float(gmap.log_odds_3d[w35]), 1.85)
+        self.assertEqual(int(gmap.cell_state[w16]), STATE_OBSTACLE_3D)
+        self.assertEqual(int(gmap.cell_state[pole]), STATE_OBSTACLE_3D)
+
+        # 2) Chodec odejde: paprsek teď trefí zadní stěnu na x=5.25 m, y in [-0.2,+0.3], zatímco sloup na (2.05, 0.85) zůstává
+        cls_clear = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_clear[60 + 52, 58:63] = CellClass.OBSTACLE  # back wall across y in [-0.2, +0.3] at x=5.25 m
+        cls_clear[60 + 20, 60 + 8] = CellClass.OBSTACLE  # pole still present
+        for _ in range(3):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_clear)
+
+        back_w = gmap.world_to_idx_10(5.25, 0.05)
+        self.assertEqual(int(gmap.cell_state[w35]), STATE_UNKNOWN)  # vzdálený chodec vyčištěn zpět na UNKNOWN
+        self.assertEqual(int(gmap.cell_state[w16]), STATE_FREE)     # blízký chodec nad potvrzenou zemí zpět na FREE
+        self.assertEqual(int(gmap.cell_state[back_w]), STATE_OBSTACLE_3D)
+        self.assertEqual(int(gmap.cell_state[pole]), STATE_OBSTACLE_3D)
+
+    def test_safe_return_home_tiers_nose_escape_and_180_turnaround(self):
+        # 1) Tier 3 plan_path_to: přepážka odděluje start (0,0) od robota (-4.0, 0.0) -> nesmí projít zdí,
+        #    vrátí cestu k nejbližšímu dosažitelnému bodu na naší straně zdi; při prázdné home_path motion_controller stojí (v=0)
+        gmap = TraversabilityGridMap(radius_m=10.0, cell_size_m=0.10, pad_m=2.0)
+        cls_left = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_left[50:88, 45:76] = CellClass.SMOOTH      # podlaha kolem robota (-4.0, 0.0) .. (-2.2, 0.0)
+        cls_left[78:83, 45:76] = CellClass.OBSTACLE    # dělicí zeď v x = -2.2..-1.8
+        cls_right = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_right[45:75, 45:76] = CellClass.SMOOTH     # podlaha kolem startu (0, 0)
+        cls_right[38:43, 45:76] = CellClass.OBSTACLE   # táž dělicí zeď z pohledu od startu
+        for _ in range(3):
+            gmap.integrate_surface_patch(-4.0, 0.0, 0.0, cls_left)
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_right)
+        plan = gmap.build_planning_grid(hard_radius_m=0.38)
+        fe = FrontierExplorer(radius_m=10.0)
+        hp = fe.plan_path_to(plan, -4.0, 0.0, 0.0, 0.0)
+        self.assertGreater(len(hp), 0)
+        self.assertLess(hp[-1][0], -2.0)  # zůstane bezpečně před dělicí zdí
+
+        ctrl = ExploreMotionController(radius_m=10.0, scan_on_start=False)
+        ctrl.start()
+        ctrl.request_return_home()
+        pose_blocked = ExplorePose(x_m=-8.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+        out_stop = ctrl.step(1.0, pose_blocked, obstacle_m=2.0, target=None, frontiers_remaining=0, home_path=[], plan_grid=plan, frames_integrated=5)
+        self.assertEqual(out_stop.nav_state, NAV_RETURNING_HOME)
+        self.assertAlmostEqual(out_stop.target_v_cms, 0.0, places=3)
+        self.assertEqual(out_stop.event, "FORCE_REPLAN")
+
+        # 2) ESCAPE ochrana čumáku: když obs_m klesá k 0.05 m, otočí směr _escape_turn_dir od zdi
+        pose0 = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=10.0)
+        ctrl._enter_escape(10.0, pose0, turn_dir=1.0)
+        ctrl.step(10.1, pose0, obstacle_m=0.11, target=None, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        ctrl.step(10.35, pose0, obstacle_m=0.05, target=None, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+        self.assertEqual(ctrl._escape_turn_dir, -1.0)
+
+        # 3) Otočka o 180° (yaw_err = 170°): plynule otáčí na místě při v=0 i přes obs_m=0.20 m po dobu 4 s (bez AVOIDING/ESCAPE)
+        ctrl_ta = ExploreMotionController(radius_m=10.0, scan_on_start=False)
+        ctrl_ta.start()
+        pose_ta = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+        back_tgt = FrontierTarget(
+            cluster_id=0, viewpoint_x=-2.0, viewpoint_y=0.35, viewpoint_yaw_rad=math.pi,
+            frontier_x=-2.5, frontier_y=0.35, gain_cells=5, path_dist_m=2.0,
+            path_xy=[(-1.0, 0.18), (-2.0, 0.35)], is_boundary=False, score=1.0,
+        )
+        for i in range(40):
+            out_ta = ctrl_ta.step(1.0 + 0.1 * i, pose_ta, obstacle_m=0.20, target=back_tgt, frontiers_remaining=1, home_path=[], plan_grid=plan, frames_integrated=5)
+            self.assertEqual(out_ta.nav_state, NAV_EXPLORING)
+            self.assertAlmostEqual(out_ta.target_v_cms, 0.0, places=3)
+            self.assertNotAlmostEqual(out_ta.left_cms, out_ta.right_cms, places=1)
 
 
 if __name__ == "__main__":

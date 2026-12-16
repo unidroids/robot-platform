@@ -146,8 +146,10 @@ class FrontierExplorer:
 
         return clusters
 
-    def _snap_to_cspace_free(self, plan_grid: PlanningGrid, ix: int, iy: int, max_radius_cells: int = 4) -> Optional[Tuple[int, int]]:
-        if plan_grid.in_bounds(ix, iy) and plan_grid.cspace_free[ix, iy]:
+    def _snap_to_mask(
+        self, plan_grid: PlanningGrid, mask: np.ndarray, ix: int, iy: int, max_radius_cells: int = 4
+    ) -> Optional[Tuple[int, int]]:
+        if plan_grid.in_bounds(ix, iy) and mask[ix, iy]:
             return ix, iy
         best = None
         best_d2 = 1e9
@@ -159,33 +161,35 @@ class FrontierExplorer:
                 ny = iy + dy
                 if ny < 0 or ny >= plan_grid.size:
                     continue
-                if plan_grid.cspace_free[nx, ny]:
+                if mask[nx, ny]:
                     d2 = dx * dx + dy * dy
                     if d2 < best_d2:
                         best_d2 = d2
                         best = (nx, ny)
         return best
 
-    def wavefront_dijkstra(
-        self, plan_grid: PlanningGrid, start_ix: int, start_iy: int
+    def _snap_to_cspace_free(self, plan_grid: PlanningGrid, ix: int, iy: int, max_radius_cells: int = 4) -> Optional[Tuple[int, int]]:
+        return self._snap_to_mask(plan_grid, plan_grid.cspace_free, ix, iy, max_radius_cells=max_radius_cells)
+
+    def _wavefront_dijkstra_mask(
+        self,
+        plan_grid: PlanningGrid,
+        start_ix: int,
+        start_iy: int,
+        free_mask: np.ndarray,
+        cost_grid: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray, Optional[Tuple[int, int]]]:
-        """
-        Jeden průchod Dijkstrova algoritmu ze startovní buňky přes všechna dosažitelná `cspace_free`.
-        Vrací `(dist_m, parent_flat, start_cell)`.
-        """
         n = plan_grid.size
         dist = np.full((n, n), np.inf, dtype=np.float32)
         parent = np.full((n, n), -1, dtype=np.int32)
 
-        snapped = self._snap_to_cspace_free(plan_grid, start_ix, start_iy)
+        snapped = self._snap_to_mask(plan_grid, free_mask, start_ix, start_iy)
         if snapped is None:
             return dist, parent, None
 
         sx, sy = snapped
         dist[sx, sy] = 0.0
         pq: List[Tuple[float, int, int]] = [(0.0, sx, sy)]
-        free = plan_grid.cspace_free
-        cost = plan_grid.cost_20
         res = plan_grid.res_m
 
         neighbors = (
@@ -208,15 +212,24 @@ class FrontierExplorer:
                 nx, ny = cx + dx, cy + dy
                 if nx < 0 or nx >= n or ny < 0 or ny >= n:
                     continue
-                if not free[nx, ny]:
+                if not free_mask[nx, ny]:
                     continue
-                nd = d_cur + step_len * float(cost[nx, ny])
+                nd = d_cur + step_len * float(cost_grid[nx, ny])
                 if nd < dist[nx, ny]:
                     dist[nx, ny] = nd
                     parent[nx, ny] = cur_flat
                     heapq.heappush(pq, (nd, nx, ny))
 
         return dist, parent, (sx, sy)
+
+    def wavefront_dijkstra(
+        self, plan_grid: PlanningGrid, start_ix: int, start_iy: int
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[Tuple[int, int]]]:
+        """
+        Jeden průchod Dijkstrova algoritmu ze startovní buňky přes všechna dosažitelná `cspace_free`.
+        Vrací `(dist_m, parent_flat, start_cell)`.
+        """
+        return self._wavefront_dijkstra_mask(plan_grid, start_ix, start_iy, plan_grid.cspace_free, plan_grid.cost_20)
 
     def _reconstruct_path(
         self,
@@ -454,20 +467,48 @@ class FrontierExplorer:
         goal_x: float,
         goal_y: float,
     ) -> List[Tuple[float, float]]:
-        """Naplánuje cestu po bezpečném C-space z aktuální polohy k zadanému cíli (např. domů (0, 0))."""
+        """
+        Naplánuje cestu z aktuální polohy k cíli ve 3 úrovních:
+        1. Standardní C-space, 2. Úzký průchod (clearance > 0,24 m), 3. Nejbližší dosažitelný bod k cíli.
+        """
         rix, riy = plan_grid.world_to_idx(robot_x, robot_y)
         gix, giy = plan_grid.world_to_idx(goal_x, goal_y)
 
         wave_dist, parent, start_cell = self.wavefront_dijkstra(plan_grid, rix, riy)
-        if start_cell is None:
-            return []
+        if start_cell is not None:
+            snapped_goal = self._snap_to_cspace_free(plan_grid, gix, giy, max_radius_cells=6)
+            if snapped_goal is not None and math.isfinite(float(wave_dist[snapped_goal[0], snapped_goal[1]])):
+                return self._reconstruct_path(plan_grid, parent, start_cell, snapped_goal)
 
-        snapped_goal = self._snap_to_cspace_free(plan_grid, gix, giy, max_radius_cells=6)
-        if snapped_goal is None:
-            return []
+        # Tier 2: uvolněná C-space v úzkých chodbách / při drobném posunu mapy
+        free_tight = (
+            ((plan_grid.state_20 == STATE_FREE) | (plan_grid.state_20 == STATE_ROUGH))
+            & (~plan_grid.obs_20)
+            & (plan_grid.dist_m > 0.24)
+            & plan_grid.within_limit
+        )
+        cost_tight = plan_grid.cost_20 * np.where(plan_grid.dist_m <= 0.38, 3.0, 1.0).astype(np.float32)
+        tight_dist, tight_parent, tight_start = self._wavefront_dijkstra_mask(
+            plan_grid, rix, riy, free_tight, cost_tight
+        )
+        if tight_start is not None:
+            snapped_tight = self._snap_to_mask(plan_grid, free_tight, gix, giy, max_radius_cells=6)
+            if snapped_tight is not None and math.isfinite(float(tight_dist[snapped_tight[0], snapped_tight[1]])):
+                return self._reconstruct_path(plan_grid, tight_parent, tight_start, snapped_tight)
 
-        gx, gy = snapped_goal
-        if not math.isfinite(float(wave_dist[gx, gy])):
+        # Tier 3: nejbližší dosažitelný bod směrem k cíli (nikdy přímka skrz zeď)
+        best_dist, best_parent, best_start = (
+            (wave_dist, parent, start_cell) if start_cell is not None else (tight_dist, tight_parent, tight_start)
+        )
+        if best_start is None:
             return []
-
-        return self._reconstruct_path(plan_grid, parent, start_cell, (gx, gy))
+        fx, fy = np.where(np.isfinite(best_dist))
+        if len(fx) == 0:
+            return []
+        wx = plan_grid.origin_x + (fx.astype(np.float32) + 0.5) * plan_grid.res_m
+        wy = plan_grid.origin_y + (fy.astype(np.float32) + 0.5) * plan_grid.res_m
+        d_goal = np.hypot(wx - float(goal_x), wy - float(goal_y))
+        best_idx = int(np.argmin(d_goal))
+        if float(d_goal[best_idx]) <= math.hypot(robot_x - goal_x, robot_y - goal_y) - 0.40:
+            return self._reconstruct_path(plan_grid, best_parent, best_start, (int(fx[best_idx]), int(fy[best_idx])))
+        return []

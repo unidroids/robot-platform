@@ -28,6 +28,7 @@ try:
     from .grid_map import PlanningGrid, TraversabilityGridMap
     from .motion_controller import ExploreMotionController, NAV_FINISHED, NAV_IDLE, NAV_RETURNING_HOME
     from .pose_tracker import ExplorePose, ExplorePoseTracker
+    from .scan_matcher import ScanToMapMatcher
     from .shm_reader import DeskewedFrame, DeskewedShmReader
 except (ImportError, ValueError):
     from data_logger import ExploreDataLogger
@@ -36,6 +37,7 @@ except (ImportError, ValueError):
     from grid_map import PlanningGrid, TraversabilityGridMap
     from motion_controller import ExploreMotionController, NAV_FINISHED, NAV_IDLE, NAV_RETURNING_HOME
     from pose_tracker import ExplorePose, ExplorePoseTracker
+    from scan_matcher import ScanToMapMatcher
     from shm_reader import DeskewedFrame, DeskewedShmReader
 
 
@@ -58,6 +60,7 @@ class ExplorePilotService:
         self.grid_map: Optional[TraversabilityGridMap] = None
         self.planner: Optional[FrontierExplorer] = None
         self.controller: Optional[ExploreMotionController] = None
+        self.scan_matcher: Optional[ScanToMapMatcher] = None
 
         self.running = False
         self._zmq_thread: Optional[threading.Thread] = None
@@ -177,6 +180,7 @@ class ExplorePilotService:
         cell_size_m = float(cfg.get("cell_size_m", 0.10))
         viewpoint_clearance_m = float(cfg.get("viewpoint_clearance_m", 0.44))
         scan_on_start = bool(cfg.get("scan_on_start", True))
+        enable_scan_matching = bool(cfg.get("enable_scan_matching", True))
 
         self.pose_tracker.reset()
         self.grid_map = TraversabilityGridMap(radius_m=self.radius_m, cell_size_m=cell_size_m, pad_m=12.0)
@@ -189,6 +193,7 @@ class ExplorePilotService:
             scan_on_start=scan_on_start,
         )
         self.controller.start()
+        self.scan_matcher = ScanToMapMatcher() if enable_scan_matching else None
 
         with self._lock:
             self._latest_frame = None
@@ -321,6 +326,8 @@ class ExplorePilotService:
             run_dir = self.logger.run_dir
 
         try:
+            corr = self.pose_tracker.get_correction_stats()
+            mx, my, _ = self.pose_tracker.get_map_pose()
             gmap.save_outputs(
                 run_dir,
                 traj,
@@ -328,8 +335,13 @@ class ExplorePilotService:
                     "final_state": self.state,
                     "final_nav_state": self._nav_state,
                     "traveled_m": round(self.pose_tracker.traveled_m, 2),
-                    "pose_x_m": round(self.pose_tracker.pose.x_m, 3),
-                    "pose_y_m": round(self.pose_tracker.pose.y_m, 3),
+                    "pose_x_m": round(mx, 3),
+                    "pose_y_m": round(my, 3),
+                    "map_corr_count": corr["map_corr_count"],
+                    "loop_closure_count": corr["loop_closure_count"],
+                    "map_corr_x_m": corr["corr_x_m"],
+                    "map_corr_y_m": corr["corr_y_m"],
+                    "map_corr_yaw_deg": corr["corr_yaw_deg"],
                 },
             )
             print(f"[PilotExplore] Výstupy mapy uloženy do: {run_dir}")
@@ -341,6 +353,8 @@ class ExplorePilotService:
             stats = dict(self._map_stats) if self._map_stats else {}
             f_cnt = self._frontiers_count
         p = self.pose_tracker.pose
+        mx, my, myaw = self.pose_tracker.get_map_pose()
+        corr = self.pose_tracker.get_correction_stats()
         obs_m = self._effective_obstacle_m(time.monotonic())
         data = {
             "state": self.state,
@@ -348,10 +362,10 @@ class ExplorePilotService:
             "nav_info": self._nav_info,
             "source": self.source,
             "info": self.status_info,
-            "x_m": round(p.x_m, 3),
-            "y_m": round(p.y_m, 3),
-            "yaw_deg": round(math.degrees(p.yaw_rad), 2),
-            "distance_from_start_m": round(math.hypot(p.x_m, p.y_m), 2),
+            "x_m": round(mx, 3),
+            "y_m": round(my, 3),
+            "yaw_deg": round(math.degrees(myaw), 2),
+            "distance_from_start_m": round(math.hypot(mx, my), 2),
             "traveled_m": round(self.pose_tracker.traveled_m, 2),
             "radius_limit_m": self.radius_m,
             "explored_area_m2": stats.get("explored_area_m2", 0.0),
@@ -359,6 +373,11 @@ class ExplorePilotService:
             "frontiers_count": f_cnt,
             "loc_source": p.source,
             "loc_rmse_m": round(p.rmse_m, 4),
+            "map_corr_count": corr["map_corr_count"],
+            "loop_closure_count": corr["loop_closure_count"],
+            "map_corr_x_m": corr["corr_x_m"],
+            "map_corr_y_m": corr["corr_y_m"],
+            "map_corr_yaw_deg": corr["corr_yaw_deg"],
             "speed_cms": round(self._current_speed_cms, 1),
             "obstacle_distance_cm": round(obs_m * 100.0, 1) if obs_m > 0 else -1.0,
             "map_dir": str(self.logger.run_dir) if self.logger else "",
@@ -444,11 +463,12 @@ class ExplorePilotService:
             pass
 
     def _queue_surface_frame(self, frame: DeskewedFrame) -> None:
-        p = self.pose_tracker.pose
+        p_valid = self.pose_tracker.pose.valid
+        odom_pose = self.pose_tracker.get_raw_odom_pose()
         with self._lock:
             self._latest_frame = frame
-            if p.valid and frame.seq != self._last_queued_seq:
-                self._pending_frames.append((frame, (p.x_m, p.y_m, p.yaw_rad)))
+            if p_valid and frame.seq != self._last_queued_seq:
+                self._pending_frames.append((frame, odom_pose))
                 if len(self._pending_frames) > 8:
                     self._pending_frames = self._pending_frames[-8:]
                 self._last_queued_seq = frame.seq
@@ -480,6 +500,55 @@ class ExplorePilotService:
             if self.state == "PAUSED" and self.source == "OOW_LOST" and self._oow_tcp_ok:
                 self.resume_service(source="OOW_ZMQ", info="OOW dohled obnoven")
 
+    def _process_surface_frame(
+        self, frame: DeskewedFrame, odom_pose: Tuple[float, float, float], now: float
+    ) -> None:
+        if self.grid_map is None:
+            return
+        ox, oy, oyaw = odom_pose
+        mx, my, myaw = self.pose_tracker.odom_to_map(ox, oy, oyaw)
+        protect_old = False
+        if self.scan_matcher is not None:
+            mres = self.scan_matcher.match(
+                self.grid_map,
+                mx,
+                my,
+                myaw,
+                frame.cls_grid,
+                traveled_m=self.pose_tracker.traveled_m,
+                now=now,
+            )
+            protect_old = mres.protect_old_walls
+            if mres.accepted:
+                self.pose_tracker.set_map_pose_for_odom(
+                    ox,
+                    oy,
+                    oyaw,
+                    mres.corrected_x,
+                    mres.corrected_y,
+                    mres.corrected_yaw,
+                    is_loop_closure=(mres.mode == "loop_closure"),
+                )
+                mx, my, myaw = mres.corrected_x, mres.corrected_y, mres.corrected_yaw
+                if mres.mode == "loop_closure":
+                    print(
+                        f"[PilotExplore] LOOP-CLOSURE: dx={mres.dx:+.2f}m, dy={mres.dy:+.2f}m, "
+                        f"dyaw={math.degrees(mres.dyaw_rad):+.1f}deg "
+                        f"(score {mres.score_before:.2f}->{mres.score_after:.2f}, inliers {mres.inlier_after * 100:.0f}%)"
+                    )
+                    self._force_replan_event.set()
+            if mres.skip_integration:
+                return
+
+        self.grid_map.integrate_surface_patch(
+            mx,
+            my,
+            myaw,
+            frame.cls_grid,
+            roughness_mm=frame.roughness_mm,
+            protect_old_walls=protect_old,
+        )
+
     def _planning_loop(self) -> None:
         while self.running:
             self._force_replan_event.wait(timeout=0.25)
@@ -501,42 +570,31 @@ class ExplorePilotService:
                 cur_tgt = self._current_target
 
             integrated_any = False
-            for q_frame, (qx, qy, qyaw) in pending:
+            for q_frame, odom_pose in pending:
                 if q_frame.seq > prev_seq:
-                    self.grid_map.integrate_surface_patch(
-                        qx,
-                        qy,
-                        qyaw,
-                        q_frame.cls_grid,
-                        roughness_mm=q_frame.roughness_mm,
-                    )
+                    self._process_surface_frame(q_frame, odom_pose, now)
                     prev_seq = q_frame.seq
                     integrated_any = True
 
             if not integrated_any and frame is not None and frame.seq != prev_seq:
-                self.grid_map.integrate_surface_patch(
-                    pose.x_m,
-                    pose.y_m,
-                    pose.yaw_rad,
-                    frame.cls_grid,
-                    roughness_mm=frame.roughness_mm,
-                )
+                self._process_surface_frame(frame, self.pose_tracker.get_raw_odom_pose(), now)
                 prev_seq = frame.seq
 
             if prev_seq != self._last_integrated_seq:
                 with self._lock:
                     self._last_integrated_seq = prev_seq
 
+            px, py, pyaw = self.pose_tracker.get_map_pose()
             plan_grid = self.grid_map.build_planning_grid()
             stats = self.grid_map.compute_stats()
 
             if self._nav_state == NAV_RETURNING_HOME:
-                home_path = self.planner.plan_path_to(plan_grid, pose.x_m, pose.y_m, 0.0, 0.0)
+                home_path = self.planner.plan_path_to(plan_grid, px, py, 0.0, 0.0)
                 next_tgt = None
                 f_cnt = 0
             else:
                 next_tgt, f_cnt = self.planner.select_next_target(
-                    plan_grid, pose.x_m, pose.y_m, pose.yaw_rad, current_target=cur_tgt, now=now
+                    plan_grid, px, py, pyaw, current_target=cur_tgt, now=now
                 )
                 home_path = []
 
@@ -548,9 +606,9 @@ class ExplorePilotService:
                 self._home_path = home_path
                 if (
                     len(self._trajectory_xy) == 0
-                    or math.hypot(pose.x_m - self._trajectory_xy[-1][0], pose.y_m - self._trajectory_xy[-1][1]) >= 0.25
+                    or math.hypot(px - self._trajectory_xy[-1][0], py - self._trajectory_xy[-1][1]) >= 0.25
                 ):
-                    self._trajectory_xy.append((pose.x_m, pose.y_m))
+                    self._trajectory_xy.append((px, py))
 
     def _control_loop(self) -> None:
         while self.running:

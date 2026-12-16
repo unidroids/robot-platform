@@ -32,6 +32,8 @@ STATE_TERRAIN_HAZARD = 3
 STATE_OBSTACLE_3D = 4
 STATE_OUTSIDE_LIMIT = 5
 
+STATIC_WALL_LOG_ODDS = 1.65
+
 
 @dataclass
 class PlanningGrid:
@@ -93,6 +95,7 @@ class TraversabilityGridMap:
         self.cell_state = np.zeros((self.N, self.N), dtype=np.uint8)
         self.roughness_cost = np.zeros((self.N, self.N), dtype=np.uint8)
         self.roughness_min_range_m = np.full((self.N, self.N), np.inf, dtype=np.float32)
+        self.wall_first_frame = np.zeros((self.N, self.N), dtype=np.int32)
 
         # Předpočítaná maska kruhového limitu
         coords = self.origin_x + (np.arange(self.N, dtype=np.float32) + 0.5) * self.cell_size_m
@@ -149,6 +152,8 @@ class TraversabilityGridMap:
         pose_y: float,
         pose_yaw_rad: float,
         cls_arr: np.ndarray,
+        protect_old_walls: bool = False,
+        min_old_wall_age_frames: int = 40,
     ) -> None:
         """
         Prostřelí 2D paprsky k platným vzdálenějším dopadům (až 5,8 m) a sníží `log_odds_3d`
@@ -201,6 +206,14 @@ class TraversabilityGridMap:
         b_c = np.floor((np.arctan2(dy, dx) + math.pi) * inv_bin).astype(np.int32) % 360
 
         carve_m = (r_c >= 0.45) & (r_c <= carve_limit[b_c])
+        if protect_old_walls and np.any(carve_m):
+            wff = self.wall_first_frame[cx, cy]
+            old_static = (
+                (self.log_odds_3d[cx, cy] >= 2.0)
+                & (wff > 0)
+                & ((self.frames_integrated + 1 - wff) >= min_old_wall_age_frames)
+            )
+            carve_m = carve_m & (~old_static)
         if np.any(carve_m):
             ccx = cx[carve_m]
             ccy = cy[carve_m]
@@ -216,13 +229,16 @@ class TraversabilityGridMap:
         roughness_mm: Optional[np.ndarray] = None,
         max_ground_range_m: float = 2.5,
         max_roughness_range_m: float = 2.0,
+        protect_old_walls: bool = False,
     ) -> None:
         """
         Vektorově promítne 120×120 neinflovaný lokální `SurfacePatch` do globální 10cm mapy.
         Buňky `UNKNOWN` (0) se ignorují (striktní pravidlo potvrzení země).
         """
         cls_arr = np.asarray(cls_grid, dtype=np.uint8)
-        self._carve_dynamic_obstacles(pose_x, pose_y, pose_yaw_rad, cls_arr)
+        self._carve_dynamic_obstacles(
+            pose_x, pose_y, pose_yaw_rad, cls_arr, protect_old_walls=protect_old_walls
+        )
         valid_mask = cls_arr != CellClass.UNKNOWN
         if not np.any(valid_mask):
             return
@@ -274,7 +290,17 @@ class TraversabilityGridMap:
             u_free = np.unique(flat_idx[m_free])
             ufx, ufy = u_free // self.N, u_free % self.N
             self.log_odds_trav[ufx, ufy] = np.clip(self.log_odds_trav[ufx, ufy] - 0.45, -4.0, 4.0)
-            self.log_odds_3d[ufx, ufy] = np.clip(self.log_odds_3d[ufx, ufy] - 0.25, -4.0, 4.0)
+            if protect_old_walls:
+                wff = self.wall_first_frame[ufx, ufy]
+                old_static = (
+                    (self.log_odds_3d[ufx, ufy] >= 2.0)
+                    & (wff > 0)
+                    & ((self.frames_integrated + 1 - wff) >= 40)
+                )
+                l3_dec = np.where(old_static, self.log_odds_3d[ufx, ufy], self.log_odds_3d[ufx, ufy] - 0.25)
+                self.log_odds_3d[ufx, ufy] = np.clip(l3_dec, -4.0, 4.0)
+            else:
+                self.log_odds_3d[ufx, ufy] = np.clip(self.log_odds_3d[ufx, ufy] - 0.25, -4.0, 4.0)
 
             fx = gx[m_free]
             fy = gy[m_free]
@@ -348,6 +374,13 @@ class TraversabilityGridMap:
         new_state[l3 >= 0.85] = STATE_OBSTACLE_3D
         new_state[~within & (l3 < 0.85) & (lt < 0.65)] = STATE_OUTSIDE_LIMIT
         self.cell_state[ux, uy] = new_state
+
+        newly_static = (l3 >= STATIC_WALL_LOG_ODDS) & (self.wall_first_frame[ux, uy] == 0)
+        if np.any(newly_static):
+            self.wall_first_frame[ux[newly_static], uy[newly_static]] = self.frames_integrated + 1
+        cleared_wall = l3 < 0.85
+        if np.any(cleared_wall):
+            self.wall_first_frame[ux[cleared_wall], uy[cleared_wall]] = 0
 
         if mark_rough_hint is not None and gx_all is not None and gy_all is not None and np.any(mark_rough_hint):
             rx = gx_all[mark_rough_hint]

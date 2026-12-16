@@ -40,6 +40,7 @@ from pilot_explore.motion_controller import (
     NAV_RETURNING_HOME,
 )
 from pilot_explore.pose_tracker import ExplorePose, ExplorePoseTracker, wrap_pi
+from pilot_explore.scan_matcher import ScanToMapMatcher
 from pilot_explore.service import ExplorePilotService
 from pilot_explore.shm_reader import (
     CellClass,
@@ -907,6 +908,231 @@ class TestPilotExploreRegressions(unittest.TestCase):
             self.assertEqual(out_ta.nav_state, NAV_EXPLORING)
             self.assertAlmostEqual(out_ta.target_v_cms, 0.0, places=3)
             self.assertNotAlmostEqual(out_ta.left_cms, out_ta.right_cms, places=1)
+
+
+class TestScanToMapLocalization(unittest.TestCase):
+    @staticmethod
+    def _corridor_obs_fn(theta_rad: float = 0.0, t_junction: bool = False):
+        c = math.cos(theta_rad)
+        s = math.sin(theta_rad)
+
+        def obs(wx: float, wy: float) -> bool:
+            # Převod do souřadného systému chodby: u podél chodby, v napříč chodby
+            u = c * wx + s * wy
+            v = -s * wx + c * wy
+            if not t_junction:
+                return -2.0 <= u <= 18.0 and (1.35 <= abs(v) <= 1.75)
+            # T-křižovatka na konci chodby: hlavní koridor u in [-2, 12], |v|=1.4..1.8;
+            # příčná chodba u in [12, 15.2] s koncovou zdí v u in [15.0, 15.4] a bočními v |v|<=4.0
+            if -2.0 <= u <= 12.0 and (1.35 <= abs(v) <= 1.75):
+                return True
+            if 15.0 <= u <= 15.4 and abs(v) <= 4.2:
+                return True
+            if 11.8 <= u <= 15.2 and (3.8 <= abs(v) <= 4.2):
+                return True
+            return False
+
+        return obs
+
+    def _build_corridor_map(
+        self,
+        theta_rad: float = 0.0,
+        t_junction: bool = False,
+        n_frames: int = 55,
+    ) -> TraversabilityGridMap:
+        gmap = TraversabilityGridMap(radius_m=22.0, cell_size_m=0.10, pad_m=4.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+        obs_fn = self._corridor_obs_fn(theta_rad=theta_rad, t_junction=t_junction)
+        c = math.cos(theta_rad)
+        s = math.sin(theta_rad)
+        u_max = 12.5 if t_junction else 13.0
+        for i in range(n_frames):
+            u = 0.5 + (u_max * i) / max(1, n_frames - 1)
+            rx = u * c
+            ry = u * s
+            cls_grid, _ = synthesize_surface_patch(rx, ry, theta_rad, obs_fn)
+            gmap.integrate_surface_patch(rx, ry, theta_rad, cls_grid)
+        return gmap
+
+    def test_pose_tracker_se2_correction_preserves_traveled_and_rotates_motion(self):
+        tr = ExplorePoseTracker()
+        for step_i, xm in enumerate((0.0, 1.0, 2.0, 3.0, 4.0)):
+            tr.update_local_odom({"x_m": xm, "y_m": 0.0, "yaw_deg": 0.0, "ready": True}, now=1.0 + 0.25 * step_i)
+        traveled_before = tr.traveled_m
+        self.assertAlmostEqual(traveled_before, 4.0, places=3)
+
+        # Aplikujeme opravu pózy z (4, 0, 0°) na (4.0, -1.5, -10°) při stejné odometrii
+        ox, oy, oyaw = tr.get_raw_odom_pose()
+        tr.set_map_pose_for_odom(
+            ox, oy, oyaw, 4.0, -1.5, math.radians(-10.0), is_loop_closure=True
+        )
+        self.assertAlmostEqual(tr.traveled_m, traveled_before, places=4)
+        mx, my, myaw = tr.get_map_pose()
+        self.assertAlmostEqual(mx, 4.0, places=3)
+        self.assertAlmostEqual(my, -1.5, places=3)
+        self.assertAlmostEqual(math.degrees(myaw), -10.0, places=2)
+        self.assertEqual(tr.loop_closure_count, 1)
+
+        # Další kroky vpřed v surové odometrii (+2.0 m v +X_odom) musí jet pod opraveným úhlem -10°
+        tr.update_local_odom({"x_m": 5.0, "y_m": 0.0, "yaw_deg": 0.0, "ready": True}, now=2.5)
+        tr.update_local_odom({"x_m": 6.0, "y_m": 0.0, "yaw_deg": 0.0, "ready": True}, now=3.0)
+        mx2, my2, myaw2 = tr.get_map_pose()
+        self.assertAlmostEqual(mx2, 4.0 + 2.0 * math.cos(math.radians(-10.0)), places=3)
+        self.assertAlmostEqual(my2, -1.5 + 2.0 * math.sin(math.radians(-10.0)), places=3)
+        self.assertAlmostEqual(math.degrees(myaw2), -10.0, places=2)
+
+        tr.reset()
+        self.assertEqual(tr.map_corr_count, 0)
+        self.assertEqual(tr.loop_closure_count, 0)
+        self.assertEqual(tr.odom_to_map(1.0, 2.0, 0.5), (1.0, 2.0, 0.5))
+
+    def test_local_matcher_1d_corridor_observability_vs_2d_junction(self):
+        # 1) Rovná chodba otočená o 35°: koriguje příčnou chybu + yaw, ale podélnou složku nechá na pokoji
+        theta = math.radians(35.0)
+        gmap = self._build_corridor_map(theta_rad=theta, t_junction=False, n_frames=36)
+        obs_fn = self._corridor_obs_fn(theta_rad=theta, t_junction=False)
+
+        c = math.cos(theta)
+        s = math.sin(theta)
+        true_u, true_v = 6.5, 0.0
+        true_x = true_u * c - true_v * s
+        true_y = true_u * s + true_v * c
+        cls_grid, _ = synthesize_surface_patch(true_x, true_y, theta, obs_fn)
+
+        # Injektujeme chybu: podélně +0.22 m, příčně +0.26 m, yaw +3.2°
+        err_u, err_v = 0.22, 0.26
+        pose_x = true_x + err_u * c - err_v * s
+        pose_y = true_y + err_u * s + err_v * c
+        pose_yaw = wrap_pi(theta + math.radians(3.2))
+
+        matcher = ScanToMapMatcher()
+        res = matcher.match(gmap, pose_x, pose_y, pose_yaw, cls_grid, traveled_m=6.5, now=10.0)
+        self.assertTrue(res.accepted, f"Local match neuspěl: {res}")
+        self.assertEqual(res.mode, "local")
+        self.assertFalse(res.observability_2d)
+
+        corr_u = res.dx * c + res.dy * s
+        corr_v = -res.dx * s + res.dy * c
+        self.assertLess(abs(corr_u), 0.035, f"Podélná korekce v rovném koridoru byla moc velká: {corr_u:.3f} m")
+        self.assertLess(corr_v, -0.04, f"Příčná korekce měla opravit +0.26 m chybu směrem k 0: {corr_v:.3f} m")
+        self.assertLess(res.dyaw_rad, -math.radians(0.4))
+
+        # 2) T-křižovatka u koncové stěny -> plná 2D pozorovatelnost
+        gmap_t = self._build_corridor_map(theta_rad=0.0, t_junction=True, n_frames=55)
+        obs_t = self._corridor_obs_fn(theta_rad=0.0, t_junction=True)
+        cls_t, _ = synthesize_surface_patch(11.0, 0.0, 0.0, obs_t)
+        matcher_t = ScanToMapMatcher()
+        res_t = matcher_t.match(
+            gmap_t, 11.24, 0.22, math.radians(3.0), cls_t, traveled_m=11.0, now=10.0
+        )
+        self.assertTrue(res_t.accepted, f"2D local match neuspěl: {res_t}")
+        self.assertTrue(res_t.observability_2d)
+        self.assertLess(res_t.dx, -0.04)
+        self.assertLess(res_t.dy, -0.04)
+        self.assertLess(res_t.dyaw_rad, 0.0)
+
+    def test_wide_loop_closure_hallway_return_and_t_junction(self):
+        # 1) Scénář 01-30-46: návrat chodbou k (0, 0) s velkým driftem (+1.25 m stranou, +5.0° yaw)
+        gmap = self._build_corridor_map(theta_rad=0.0, t_junction=False, n_frames=60)
+        obs_fn = self._corridor_obs_fn(theta_rad=0.0, t_junction=False)
+
+        # Robot jede zpět chodbou směrem k (0, 0) na skutečné poloze (5.5, 0.0, yaw=pi), ale odometrie je posunutá
+        true_x, true_y, true_yaw = 5.5, 0.0, math.pi
+        cls_ret, _ = synthesize_surface_patch(true_x, true_y, true_yaw, obs_fn)
+
+        tr = ExplorePoseTracker()
+        tr.update_local_odom({"x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0, "ready": True}, now=1.0)
+        tr.update_local_odom({"x_m": 5.5, "y_m": 1.25, "yaw_deg": 185.0, "ready": True}, now=2.0)
+
+        matcher = ScanToMapMatcher()
+        ox, oy, oyaw = tr.get_raw_odom_pose()
+        mx, my, myaw = tr.odom_to_map(ox, oy, oyaw)
+        res = matcher.match(gmap, mx, my, myaw, cls_ret, traveled_m=32.0, now=60.0)
+        self.assertTrue(res.accepted, f"Loop-closure v koridoru se neaktivovalo: {res}")
+        self.assertEqual(res.mode, "loop_closure")
+
+        tr.set_map_pose_for_odom(
+            ox, oy, oyaw, res.corrected_x, res.corrected_y, res.corrected_yaw, is_loop_closure=True
+        )
+        snapped_x, snapped_y, snapped_yaw = tr.get_map_pose()
+        self.assertLess(abs(snapped_y - true_y), 0.18)
+        self.assertLess(abs(math.degrees(wrap_pi(snapped_yaw - true_yaw))), 1.5)
+
+        # Následný návrat domů přes FrontierExplorer vede bezpečně koridorem na (0, 0)
+        plan = gmap.build_planning_grid(hard_radius_m=0.38)
+        fe = FrontierExplorer(radius_m=22.0)
+        hp = fe.plan_path_to(plan, snapped_x, snapped_y, 0.0, 0.0)
+        self.assertGreater(len(hp), 2)
+        self.assertLess(math.hypot(hp[-1][0], hp[-1][1]), 0.45)
+
+        # 2) Plný 2D loop-closure při návratu k T-křižovatce s 2D driftem (dx=+1.10, dy=+1.20, dyaw=+6°)
+        gmap_t = self._build_corridor_map(theta_rad=0.0, t_junction=True, n_frames=60)
+        obs_t = self._corridor_obs_fn(theta_rad=0.0, t_junction=True)
+        # Simulujeme, že robot po zmapování křižovatky odjel prozkoumat boční odbočku (45 snímků),
+        # takže stěny T-křižovatky mají věk >= 45 snímků (staré statické stěny)
+        cls_branch, _ = synthesize_surface_patch(13.5, 2.5, math.pi / 2.0, obs_t)
+        for _ in range(45):
+            gmap_t.integrate_surface_patch(13.5, 2.5, math.pi / 2.0, cls_branch)
+        cls_tj, _ = synthesize_surface_patch(10.8, 0.0, 0.0, obs_t)
+        matcher_t = ScanToMapMatcher()
+        res_tj = matcher_t.match(
+            gmap_t,
+            10.8 + 1.10,
+            1.20,
+            math.radians(6.0),
+            cls_tj,
+            traveled_m=35.0,
+            now=70.0,
+        )
+        self.assertTrue(res_tj.accepted, f"2D loop-closure neuspělo: {res_tj}")
+        self.assertEqual(res_tj.mode, "loop_closure")
+        self.assertTrue(res_tj.observability_2d)
+        self.assertLess(math.hypot(res_tj.corrected_x - 10.8, res_tj.corrected_y), 0.18)
+        self.assertLess(abs(math.degrees(res_tj.corrected_yaw)), 1.5)
+
+    def test_single_wall_never_false_snaps_and_old_walls_are_protected(self):
+        # 1) Viditelná jen jedna stěna (y=+1.4) + v mapě obě stěny (y=±1.4): s velkým driftem nesmí 1D loop-closure přeskočit
+        gmap = self._build_corridor_map(theta_rad=0.0, t_junction=False, n_frames=55)
+
+        def single_wall_obs(wx: float, wy: float) -> bool:
+            return -2.0 <= wx <= 18.0 and (1.35 <= wy <= 1.75)
+
+        cls_one, _ = synthesize_surface_patch(6.0, 0.0, 0.0, single_wall_obs)
+        matcher = ScanToMapMatcher()
+        res = matcher.match(gmap, 6.0, 1.35, 0.0, cls_one, traveled_m=30.0, now=50.0)
+        self.assertNotEqual(res.mode, "loop_closure")
+
+        # 2) protect_old_walls=True zachová starou potvrzenou zeď (>=40 snímků), ale novou dočasnou překážku vygumuje
+        gmap_p = TraversabilityGridMap(radius_m=10.0, cell_size_m=0.10, pad_m=2.0)
+        cls_old = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_old[60 + 20, 56:65] = CellClass.OBSTACLE  # stará zeď na x=2.05 m
+        for _ in range(5):
+            gmap_p.integrate_surface_patch(0.0, 0.0, 0.0, cls_old)
+
+        # Posuneme věk mapy o 42 snímků prázdným okolím tak, aby stará zeď měla věk >= 42
+        cls_pad = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for _ in range(42):
+            gmap_p.integrate_surface_patch(0.0, 0.0, 0.0, cls_pad)
+
+        # Teď přidáme čerstvého "chodce" na x=1.25 m (věk < 40)
+        cls_new = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_new[60 + 12, 59:62] = CellClass.OBSTACLE
+        for _ in range(3):
+            gmap_p.integrate_surface_patch(0.0, 0.0, 0.0, cls_new)
+
+        old_idx = gmap_p.world_to_idx_10(2.05, 0.05)
+        new_idx = gmap_p.world_to_idx_10(1.25, 0.05)
+        self.assertEqual(int(gmap_p.cell_state[old_idx]), STATE_OBSTACLE_3D)
+        self.assertEqual(int(gmap_p.cell_state[new_idx]), STATE_OBSTACLE_3D)
+
+        # Přijde pohled skrz až k x=4.05 m s protect_old_walls=True -> chodec (věk < 40) zmizí, stará zeď přežije
+        cls_through = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_through[60 + 40, 56:65] = CellClass.OBSTACLE
+        for _ in range(3):
+            gmap_p.integrate_surface_patch(0.0, 0.0, 0.0, cls_through, protect_old_walls=True)
+
+        self.assertEqual(int(gmap_p.cell_state[old_idx]), STATE_OBSTACLE_3D)
+        self.assertEqual(int(gmap_p.cell_state[new_idx]), STATE_UNKNOWN)
 
 
 if __name__ == "__main__":

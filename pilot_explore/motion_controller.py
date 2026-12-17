@@ -82,11 +82,11 @@ class ExploreMotionController:
         self._escape_start_ts: float = 0.0
         self._escape_turn_accum_rad: float = 0.0
         self._escape_prev_yaw_rad: Optional[float] = None
-        self._escape_turn_dir: float = 1.0
+        self._escape_turn_dir: float = -1.0
         self._escape_prev_obs_m: float = -1.0
         self._escape_reversed: bool = False
         self._escape_crawl_until_ts: float = -1e9
-        self._last_escape_dir: float = -1.0
+        self._last_escape_dir: float = 1.0
         self._last_escape_ts: float = -1e9
         self._escape_return_state: str = NAV_EXPLORING
 
@@ -114,7 +114,7 @@ class ExploreMotionController:
         self._escape_prev_obs_m = -1.0
         self._escape_reversed = False
         self._escape_crawl_until_ts = -1e9
-        self._last_escape_dir = -1.0
+        self._last_escape_dir = 1.0
         self._last_escape_ts = -1e9
         self._escape_return_state = NAV_EXPLORING
         self._last_v_cms = 0.0
@@ -325,7 +325,10 @@ class ExploreMotionController:
         Speciální režim otočení o ~180° na místě v úzkém prostoru: při v = 0 toleruje těsný průchod čumáku (0.08-0.35 m).
         """
         if self._turnaround_dir is None and abs(yaw_err) > math.radians(115.0):
-            pref = math.copysign(1.0, yaw_err) if abs(yaw_err) > 1e-6 else 1.0
+            if abs(yaw_err) >= math.radians(175.0) or abs(yaw_err) <= 1e-6:
+                pref = -1.0
+            else:
+                pref = math.copysign(1.0, yaw_err)
             self._turnaround_dir = self._choose_side_clearance_dir(pose, plan_grid, default_dir=pref)
             self._turnaround_reversed = False
         if self._turnaround_dir is not None:
@@ -409,7 +412,7 @@ class ExploreMotionController:
                 self.nav_info = "Úvodní sken hotov, vybírám cíl"
             else:
                 v_fwd_cms = 0.0
-                w_rad_s = math.radians(35.0)
+                w_rad_s = -math.radians(35.0)
                 deg_done = min(360.0, math.degrees(self._init_accum_yaw_rad))
                 self.nav_info = f"Úvodní 360° sken ({deg_done:.0f}°)"
                 v_fwd_cms, w_rad_s, em = self._apply_safety_guards(pose, v_fwd_cms, w_rad_s, obstacle_m)

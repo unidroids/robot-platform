@@ -181,11 +181,16 @@ class ExplorePilotService:
         viewpoint_clearance_m = float(cfg.get("viewpoint_clearance_m", 0.44))
         scan_on_start = bool(cfg.get("scan_on_start", True))
         enable_scan_matching = bool(cfg.get("enable_scan_matching", True))
+        keep_right = bool(cfg.get("keep_right", True))
 
         self.pose_tracker.reset()
         self.grid_map = TraversabilityGridMap(radius_m=self.radius_m, cell_size_m=cell_size_m, pad_m=12.0)
         self.grid_map.mark_robot_footprint_free(0.0, 0.0)
-        self.planner = FrontierExplorer(radius_m=self.radius_m, viewpoint_clearance_m=viewpoint_clearance_m)
+        self.planner = FrontierExplorer(
+            radius_m=self.radius_m,
+            viewpoint_clearance_m=viewpoint_clearance_m,
+            keep_right=keep_right,
+        )
         self.controller = ExploreMotionController(
             radius_m=self.radius_m,
             max_speed_cms=self.max_speed_cms,

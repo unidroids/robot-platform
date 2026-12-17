@@ -67,10 +67,22 @@ class FrontierExplorer:
         radius_m: float = 50.0,
         viewpoint_clearance_m: float = 0.44,
         blacklist_ttl_s: float = 120.0,
+        keep_right: bool = True,
+        right_wall_target_m: float = 0.70,
+        right_wall_min_m: float = 0.60,
+        left_passing_target_m: float = 1.30,
+        right_wall_max_detect_m: float = 2.60,
+        right_pref_bonus: float = 1.5,
     ) -> None:
         self.radius_m = float(radius_m)
         self.viewpoint_clearance_m = float(viewpoint_clearance_m)
         self.blacklist_ttl_s = float(blacklist_ttl_s)
+        self.keep_right = bool(keep_right)
+        self.right_wall_target_m = float(right_wall_target_m)
+        self.right_wall_min_m = float(right_wall_min_m)
+        self.left_passing_target_m = float(left_passing_target_m)
+        self.right_wall_max_detect_m = float(right_wall_max_detect_m)
+        self.right_pref_bonus = float(right_pref_bonus)
         # Seznam dočasně zablokovaných oblastí (x_m, y_m, radius_m, expire_ts)
         self._blacklist: List[Tuple[float, float, float, float]] = []
 
@@ -280,6 +292,122 @@ class FrontierExplorer:
                 return False
         return True
 
+    @staticmethod
+    def _ray_wall_dist(
+        plan_grid: PlanningGrid,
+        px: float,
+        py: float,
+        dx: float,
+        dy: float,
+        max_dist_m: float = 3.2,
+        step_m: float = 0.10,
+    ) -> Tuple[float, bool]:
+        """Změří kolmou vzdálenost od `(px, py)` ve směru `(dx, dy)` k první překážce/limitu."""
+        n_steps = max(1, int(round(max_dist_m / step_m)))
+        for k in range(1, n_steps + 1):
+            r = k * step_m
+            ix, iy = plan_grid.world_to_idx(px + r * dx, py + r * dy)
+            if not plan_grid.in_bounds(ix, iy) or plan_grid.obs_20[ix, iy] or not plan_grid.within_limit[ix, iy]:
+                return r, True
+            if int(plan_grid.state_20[ix, iy]) == STATE_UNKNOWN:
+                return r, False
+        return max_dist_m, False
+
+    def _apply_keep_right_offset(
+        self,
+        plan_grid: PlanningGrid,
+        path_xy: List[Tuple[float, float]],
+    ) -> List[Tuple[float, float]]:
+        """
+        Posune vnitřní body trasy směrem k pravé stěně (vůle 0,30–0,50 m od pravého boku robota,
+        střed ~0,70 m od pravé stěny), aby vlevo zůstalo >= 1,0 m prostoru pro chodce všude,
+        kde to šířka chodby dovolí. V úzkých průchodech (< 1,5 m) drží střed.
+        """
+        if not self.keep_right or len(path_xy) < 3:
+            return path_xy
+
+        n = len(path_xy)
+        normals: List[Tuple[float, float]] = [(0.0, 0.0)] * n
+        raw_shifts: List[float] = [0.0] * n
+
+        for i in range(1, n - 1):
+            px, py = path_xy[i]
+            tx = path_xy[i + 1][0] - path_xy[i - 1][0]
+            ty = path_xy[i + 1][1] - path_xy[i - 1][1]
+            tn = math.hypot(tx, ty)
+            if tn < 1e-4:
+                continue
+            ux, uy = tx / tn, ty / tn
+            # Pravotočivé FLU: směr jízdy (ux, uy) -> pravá normála je (uy, -ux)
+            rx_n, ry_n = uy, -ux
+            normals[i] = (rx_n, ry_n)
+
+            d_right, hit_right = self._ray_wall_dist(plan_grid, px, py, rx_n, ry_n, max_dist_m=3.2)
+            d_left, hit_left = self._ray_wall_dist(plan_grid, px, py, -rx_n, -ry_n, max_dist_m=3.2)
+            width = d_left + d_right
+
+            shift = 0.0
+            if hit_right and d_right <= self.right_wall_max_detect_m:
+                if width >= self.right_wall_target_m + self.left_passing_target_m:
+                    desired_r = self.right_wall_target_m
+                    shift = d_right - desired_r
+                elif width >= self.right_wall_min_m + self.left_passing_target_m:
+                    desired_r = max(self.right_wall_min_m, width - self.left_passing_target_m)
+                    shift = d_right - desired_r
+                elif width >= 1.50:
+                    denom = max(1e-6, (self.right_wall_min_m + self.left_passing_target_m) - 1.50)
+                    alpha = (width - 1.50) / denom
+                    desired_r = (1.0 - alpha) * (0.5 * width) + alpha * self.right_wall_min_m
+                    shift = d_right - desired_r
+                else:
+                    shift = 0.0
+
+                if shift > 1.20:
+                    shift = 1.20
+                elif shift < 0.0:
+                    max_left_shift = max(0.0, d_left - 0.55)
+                    shift = max(shift, -min(0.60, max_left_shift))
+            elif hit_left and d_left < self.left_passing_target_m and d_right > 0.85:
+                shift = min(0.80, self.left_passing_target_m - d_left, max(0.0, d_right - 0.80))
+
+            raw_shifts[i] = shift
+
+        shifts = list(raw_shifts)
+        for _ in range(2):
+            nxt = [0.0] * n
+            for i in range(1, n - 1):
+                nxt[i] = 0.25 * shifts[i - 1] + 0.50 * shifts[i] + 0.25 * shifts[i + 1]
+            shifts = nxt
+
+        out_path: List[Tuple[float, float]] = [path_xy[0]]
+        for i in range(1, n - 1):
+            px, py = path_xy[i]
+            rx_n, ry_n = normals[i]
+            sh = shifts[i]
+            if abs(sh) < 0.03 or (rx_n == 0.0 and ry_n == 0.0):
+                out_path.append((px, py))
+                continue
+
+            next_orig = path_xy[i + 1]
+            chosen = (px, py)
+            for mult in (1.0, 0.65, 0.35):
+                sx = px + mult * sh * rx_n
+                sy = py + mult * sh * ry_n
+                ix, iy = plan_grid.world_to_idx(sx, sy)
+                if not plan_grid.in_bounds(ix, iy) or not plan_grid.cspace_free[ix, iy]:
+                    continue
+                if float(plan_grid.dist_m[ix, iy]) < 0.50:
+                    continue
+                if self._has_line_of_sight(plan_grid, out_path[-1][0], out_path[-1][1], sx, sy) and self._has_line_of_sight(
+                    plan_grid, sx, sy, next_orig[0], next_orig[1]
+                ):
+                    chosen = (sx, sy)
+                    break
+            out_path.append(chosen)
+
+        out_path.append(path_xy[-1])
+        return out_path
+
     def _find_viewpoint_for_cluster(
         self,
         plan_grid: PlanningGrid,
@@ -420,9 +548,11 @@ class FrontierExplorer:
             d_path = float(wave_dist[vix, viy])
             gain = len(cx_arr)
 
-            # Odhad natočení na začátku trasy k viewpointu
+            # Odhad natočení na začátku trasy k viewpointu (pravidlo pravé ruky dává mírný bonus vpravo)
             ang_to_vp = math.atan2(vy - robot_y, vx - robot_x)
-            turn_pen = abs(wrap_pi(ang_to_vp - robot_yaw_rad)) / math.pi
+            signed_yaw_err = wrap_pi(ang_to_vp - robot_yaw_rad)
+            turn_pen = abs(signed_yaw_err) / math.pi
+            b_right = 1.0 if (self.keep_right and -math.radians(145.0) <= signed_yaw_err <= -math.radians(12.0)) else 0.0
 
             b_boundary = 1.0 if is_boundary else 0.0
             b_micro = 1.0 if (4 <= gain <= 20 and d_path < 6.0) else 0.0
@@ -434,6 +564,7 @@ class FrontierExplorer:
             score = (
                 1.0 * d_path
                 + 2.5 * turn_pen
+                - self.right_pref_bonus * b_right
                 - 0.08 * gain
                 - 3.0 * b_boundary
                 - 4.0 * b_micro
@@ -443,6 +574,7 @@ class FrontierExplorer:
             if score < best_score:
                 best_score = score
                 path_xy = self._reconstruct_path(plan_grid, parent, start_cell, (vix, viy))
+                path_xy = self._apply_keep_right_offset(plan_grid, path_xy)
                 best_target = FrontierTarget(
                     cluster_id=cid,
                     viewpoint_x=vx,
@@ -478,7 +610,8 @@ class FrontierExplorer:
         if start_cell is not None:
             snapped_goal = self._snap_to_cspace_free(plan_grid, gix, giy, max_radius_cells=6)
             if snapped_goal is not None and math.isfinite(float(wave_dist[snapped_goal[0], snapped_goal[1]])):
-                return self._reconstruct_path(plan_grid, parent, start_cell, snapped_goal)
+                raw_path = self._reconstruct_path(plan_grid, parent, start_cell, snapped_goal)
+                return self._apply_keep_right_offset(plan_grid, raw_path)
 
         # Tier 2: uvolněná C-space v úzkých chodbách / při drobném posunu mapy
         free_tight = (

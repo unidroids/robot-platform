@@ -1148,5 +1148,89 @@ class TestScanToMapLocalization(unittest.TestCase):
         self.assertEqual(int(gmap_p.cell_state[new_idx]), STATE_UNKNOWN)
 
 
+class TestKeepRightNavigation(unittest.TestCase):
+    @staticmethod
+    def _build_corridor_plan(half_width_m: float, x_max_m: float = 11.0, hard_radius_m: float = 0.36):
+        gmap = TraversabilityGridMap(radius_m=15.0, cell_size_m=0.10, pad_m=2.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+        cls_corridor = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(K_GRID_N):
+            xb = -6.0 + (ix + 0.5) * 0.10
+            for iy in range(K_GRID_N):
+                yb = -6.0 + (iy + 0.5) * 0.10
+                if abs(xb) <= 5.5 and abs(yb) <= half_width_m + 0.5:
+                    if abs(yb) >= half_width_m:
+                        cls_corridor[ix, iy] = CellClass.OBSTACLE
+                    else:
+                        cls_corridor[ix, iy] = CellClass.SMOOTH
+        for step_x in np.arange(0.0, x_max_m - 1.5, 2.0):
+            for _ in range(3):
+                gmap.integrate_surface_patch(float(step_x), 0.0, 0.0, cls_corridor)
+        return gmap.build_planning_grid(hard_radius_m=hard_radius_m)
+
+    def test_corridor_keep_right_outbound_and_return_and_narrow_centerline(self):
+        fe = FrontierExplorer(radius_m=15.0, keep_right=True)
+
+        # 1) Široká chodba 3,0 m (y = ±1,5 m): tam (+X) drží pravou stranu (y ~ -0,75 m), zpět (-X) opačnou pravou (y ~ +0,75 m)
+        plan_3m = self._build_corridor_plan(half_width_m=1.50, x_max_m=11.0)
+        path_out = fe.plan_path_to(plan_3m, 0.5, 0.0, 9.5, 0.0)
+        mid_out = [y for x, y in path_out if 2.0 <= x <= 8.0]
+        self.assertGreater(len(mid_out), 2)
+        self.assertTrue(all(-1.00 <= y <= -0.55 for y in mid_out), f"3m outbound y={mid_out}")
+
+        path_ret = fe.plan_path_to(plan_3m, 9.5, 0.0, 0.5, 0.0)
+        mid_ret = [y for x, y in path_ret if 2.0 <= x <= 8.0]
+        self.assertGreater(len(mid_ret), 2)
+        self.assertTrue(all(0.55 <= y <= 1.00 for y in mid_ret), f"3m return y={mid_ret}")
+
+        # 2) Střední chodba 2,0 m (y = ±1,0 m): posune se doprava na střed ~0,65 m od pravé zdi (>=0,35 m bok, >=1,0 m vlevo)
+        plan_2m = self._build_corridor_plan(half_width_m=1.00, x_max_m=11.0)
+        path_2m = fe.plan_path_to(plan_2m, 0.5, 0.0, 9.5, 0.0)
+        mid_2m = [y for x, y in path_2m if 2.0 <= x <= 8.0]
+        self.assertGreater(len(mid_2m), 2)
+        self.assertTrue(all(-0.50 <= y <= -0.20 for y in mid_2m), f"2m outbound y={mid_2m}")
+
+        # 3) Úzký průchod / dveře 1,30 m (y = ±0,65 m): drží střed, netiskne se ke zdi
+        plan_narrow = self._build_corridor_plan(half_width_m=0.65, x_max_m=9.0, hard_radius_m=0.34)
+        path_narrow = fe.plan_path_to(plan_narrow, 0.5, 0.0, 7.5, 0.0)
+        mid_narrow = [y for x, y in path_narrow if 2.0 <= x <= 6.0]
+        self.assertGreater(len(mid_narrow), 2)
+        self.assertTrue(all(abs(y) <= 0.16 for y in mid_narrow), f"1.3m narrow y={mid_narrow}")
+
+    def test_right_hand_rule_at_symmetric_t_junction_and_cw_init_scan(self):
+        # Symetrická T-křižovatka: vepředu zeď, vlevo (+Y) i vpravo (-Y) totožné frontiery
+        gmap = TraversabilityGridMap(radius_m=12.0, cell_size_m=0.10, pad_m=2.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+        cls_tj = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(K_GRID_N):
+            xb = -6.0 + (ix + 0.5) * 0.10
+            for iy in range(K_GRID_N):
+                yb = -6.0 + (iy + 0.5) * 0.10
+                if -1.5 <= xb <= 2.2 and abs(yb) <= 3.6:
+                    if xb >= 1.6:
+                        cls_tj[ix, iy] = CellClass.OBSTACLE
+                    elif xb <= 0.2 and abs(yb) >= 1.3:
+                        cls_tj[ix, iy] = CellClass.OBSTACLE
+                    elif abs(yb) <= 2.8:
+                        cls_tj[ix, iy] = CellClass.SMOOTH
+        for _ in range(4):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_tj)
+
+        plan = gmap.build_planning_grid(hard_radius_m=0.36)
+        fe = FrontierExplorer(radius_m=12.0, keep_right=True)
+        tgt, cnt = fe.select_next_target(plan, 0.0, 0.0, 0.0, now=0.0)
+        self.assertIsNotNone(tgt)
+        self.assertGreaterEqual(cnt, 2)
+        self.assertLess(tgt.viewpoint_y, -0.5, f"Očekávána pravá odbočka (y<0), vybráno {tgt}")
+
+        # Úvodní 360° sken točí doprava (CW: left_cms > right_cms)
+        ctrl = ExploreMotionController(radius_m=10.0, scan_on_start=True)
+        ctrl.start()
+        pose = ExplorePose(x_m=0.0, y_m=0.0, yaw_rad=0.0, valid=True, ts_mono=1.0)
+        out = ctrl.step(1.0, pose, obstacle_m=3.0, target=None, frontiers_remaining=0, home_path=[], plan_grid=plan, frames_integrated=1)
+        self.assertEqual(out.nav_state, NAV_INIT_SCAN)
+        self.assertGreater(out.left_cms, out.right_cms)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -138,12 +138,30 @@ class ScanToMapMatcher:
         sub_state = grid_map.cell_state[x_lo:x_hi, y_lo:y_hi]
         sub_l3 = grid_map.log_odds_3d[x_lo:x_hi, y_lo:y_hi]
         sub_wff = grid_map.wall_first_frame[x_lo:x_hi, y_lo:y_hi]
+        sub_cleared = grid_map.obs_cleared_count[x_lo:x_hi, y_lo:y_hi]
         wall_mask = (
             (sub_state == STATE_OBSTACLE_3D)
             & (sub_l3 >= STATIC_WALL_LOG_ODDS)
+            & (sub_cleared == 0)
             & (sub_wff > 0)
             & ((grid_map.frames_integrated + 1 - sub_wff) >= min_age_frames)
         )
+        if np.any(wall_mask):
+            wall_conn = (sub_state == STATE_OBSTACLE_3D) & (sub_cleared == 0)
+            sub_first = grid_map.obs_first_ts[x_lo:x_hi, y_lo:y_hi]
+            sub_last = grid_map.obs_last_ts[x_lo:x_hi, y_lo:y_hi]
+            confirmed_span = (sub_first >= 0.0) & ((sub_last - sub_first) >= grid_map.static_confirm_span_s)
+            num_cc, labels, stats, _ = cv2.connectedComponentsWithStats(wall_conn.astype(np.uint8), connectivity=8)
+            if num_cc > 1:
+                areas = stats[:, cv2.CC_STAT_AREA]
+                keep_cc = np.zeros(num_cc, dtype=bool)
+                keep_cc[1:] = areas[1:] >= 6
+                if np.any(confirmed_span):
+                    conf_labels = np.unique(labels[wall_mask & confirmed_span])
+                    conf_labels = conf_labels[conf_labels > 0]
+                    if len(conf_labels) > 0:
+                        keep_cc[conf_labels] = True
+                wall_mask = wall_mask & keep_cc[labels]
         wall_count = int(np.count_nonzero(wall_mask))
         if wall_count == 0:
             return 0, x_lo, y_lo, np.empty((0, 0), dtype=np.float32)
@@ -737,7 +755,7 @@ class ScanToMapMatcher:
                     self._pending_skip_count = 0
                     return None, True
 
-        high_conf = final_score >= 0.78 and final_inlier >= 0.75 and (final_score - score_cur) >= 0.22
+        high_conf = final_score >= 0.76 and final_inlier >= 0.75 and (final_score - score_cur) >= 0.22
         if not high_conf:
             cand = self._pending_loop_candidate
             confirmed = (

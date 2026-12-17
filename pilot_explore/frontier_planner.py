@@ -17,10 +17,10 @@ import cv2
 import numpy as np
 
 try:
-    from .grid_map import PlanningGrid, STATE_FREE, STATE_ROUGH, STATE_UNKNOWN
+    from .grid_map import PlanningGrid, STATE_FREE, STATE_OBSTACLE_3D, STATE_ROUGH, STATE_UNKNOWN
     from .pose_tracker import wrap_pi
 except (ImportError, ValueError):
-    from grid_map import PlanningGrid, STATE_FREE, STATE_ROUGH, STATE_UNKNOWN
+    from grid_map import PlanningGrid, STATE_FREE, STATE_OBSTACLE_3D, STATE_ROUGH, STATE_UNKNOWN
     from pose_tracker import wrap_pi
 
 
@@ -37,6 +37,7 @@ class FrontierTarget:
     path_xy: List[Tuple[float, float]]
     is_boundary: bool
     score: float
+    is_recheck: bool = False
 
 
 def _bresenham_cells(x0: int, y0: int, x1: int, y1: int) -> List[Tuple[int, int]]:
@@ -73,6 +74,9 @@ class FrontierExplorer:
         left_passing_target_m: float = 1.30,
         right_wall_max_detect_m: float = 2.60,
         right_pref_bonus: float = 1.5,
+        enable_barrier_recheck: bool = True,
+        recheck_wait_s: float = 15.0,
+        recheck_fragment_wait_s: float = 4.0,
     ) -> None:
         self.radius_m = float(radius_m)
         self.viewpoint_clearance_m = float(viewpoint_clearance_m)
@@ -83,11 +87,26 @@ class FrontierExplorer:
         self.left_passing_target_m = float(left_passing_target_m)
         self.right_wall_max_detect_m = float(right_wall_max_detect_m)
         self.right_pref_bonus = float(right_pref_bonus)
+        self.enable_barrier_recheck = bool(enable_barrier_recheck)
+        self.recheck_wait_s = float(recheck_wait_s)
+        self.recheck_fragment_wait_s = float(recheck_fragment_wait_s)
         # Seznam dočasně zablokovaných oblastí (x_m, y_m, radius_m, expire_ts)
         self._blacklist: List[Tuple[float, float, float, float]] = []
+        self._rechecked_regions: List[Tuple[float, float, float]] = []
 
     def reset(self) -> None:
         self._blacklist.clear()
+        self._rechecked_regions.clear()
+
+    def mark_rechecked(self, x_m: float, y_m: float, radius_m: float = 1.6, now: float = 0.0) -> None:
+        del now
+        self._rechecked_regions.append((float(x_m), float(y_m), float(radius_m)))
+
+    def _is_rechecked(self, x_m: float, y_m: float) -> bool:
+        for rx, ry, rr in self._rechecked_regions:
+            if math.hypot(x_m - rx, y_m - ry) <= rr:
+                return True
+        return False
 
     def blacklist_region(self, x_m: float, y_m: float, radius_m: float = 1.2, now: float = 0.0) -> None:
         self._blacklist.append((float(x_m), float(y_m), float(radius_m), float(now + self.blacklist_ttl_s)))
@@ -514,6 +533,173 @@ class FrontierExplorer:
             los_targets=((anchor_x, anchor_y), (fx, fy)),
         )
 
+    def detect_suspicious_barriers(
+        self, plan_grid: PlanningGrid, now: float = 0.0
+    ) -> List[Tuple[np.ndarray, np.ndarray]]:
+        """
+        Najde podezřelé krátkodobé nebo nespojité (děravé) zátarasy `OBSTACLE_3D` na rozhraní
+        `FREE <-> UNKNOWN`, které mohou být po odešlém chodci či dveřích (případ 01-25-08).
+        Pevné souvislé obvodové zdi ignoruje.
+        """
+        self._prune_blacklist(now)
+        st = plan_grid.state_20
+        known_trav = (st == STATE_FREE) | (st == STATE_ROUGH)
+        unknown_in = (st == STATE_UNKNOWN) & plan_grid.within_limit
+        if not np.any(known_trav) or not np.any(unknown_in):
+            return []
+
+        coords2 = plan_grid.origin_x + (np.arange(plan_grid.size, dtype=np.float32) + 0.5) * plan_grid.res_m
+        xx2, yy2 = np.meshgrid(coords2, coords2, indexing="ij")
+        r2 = np.hypot(xx2, yy2)
+
+        obs3d = (st == STATE_OBSTACLE_3D) & (r2 <= self.radius_m - 0.8)
+        if not np.any(obs3d):
+            return []
+
+        full_num, full_lbl, full_stats, _ = cv2.connectedComponentsWithStats(obs3d.astype(np.uint8), connectivity=8)
+        small_cc = np.zeros(full_num, dtype=bool)
+        for cid in range(1, full_num):
+            area = int(full_stats[cid, cv2.CC_STAT_AREA])
+            span_m = max(int(full_stats[cid, cv2.CC_STAT_WIDTH]), int(full_stats[cid, cv2.CC_STAT_HEIGHT])) * plan_grid.res_m
+            if area <= 25 and span_m <= 3.2:
+                small_cc[cid] = True
+        small_obs = obs3d & small_cc[full_lbl]
+
+        if plan_grid.obs_cleared_20 is not None:
+            cleared_obs = obs3d & (plan_grid.obs_cleared_20 > 0)
+        else:
+            cleared_obs = np.zeros_like(obs3d, dtype=bool)
+
+        near_trav_wide = cv2.dilate(known_trav.astype(np.uint8), np.ones((15, 15), dtype=np.uint8)) > 0
+        near_trav_tight = cv2.dilate(known_trav.astype(np.uint8), np.ones((5, 5), dtype=np.uint8)) > 0
+        near_unk = cv2.dilate(unknown_in.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0
+        cand_obs = (small_obs & near_trav_wide & near_unk) | (cleared_obs & near_trav_tight & near_unk)
+        if not np.any(cand_obs):
+            return []
+
+        grp_mask = cv2.dilate(cand_obs.astype(np.uint8), np.ones((5, 5), dtype=np.uint8))
+        grp_num, grp_lbl = cv2.connectedComponents(grp_mask, connectivity=8)
+
+        out: List[Tuple[np.ndarray, np.ndarray]] = []
+        n = plan_grid.size
+        for gid in range(1, grp_num):
+            bx, by = np.where((grp_lbl == gid) & cand_obs)
+            if len(bx) < 1:
+                continue
+
+            fx = plan_grid.origin_x + (float(np.mean(bx)) + 0.5) * plan_grid.res_m
+            fy = plan_grid.origin_y + (float(np.mean(by)) + 0.5) * plan_grid.res_m
+            if self._is_rechecked(fx, fy) or self._is_blacklisted(fx, fy):
+                continue
+
+            cx_i = int(round(float(np.mean(bx))))
+            cy_i = int(round(float(np.mean(by))))
+            u_sub = unknown_in[
+                max(0, cx_i - 6) : min(n, cx_i + 7),
+                max(0, cy_i - 6) : min(n, cy_i + 7),
+            ]
+            if int(np.count_nonzero(u_sub)) < 8:
+                continue
+
+            x_lo, x_hi = int(bx.min()), int(bx.max()) + 1
+            y_lo, y_hi = int(by.min()), int(by.max()) + 1
+            sub_mask = ((grp_lbl[x_lo:x_hi, y_lo:y_hi] == gid) & cand_obs[x_lo:x_hi, y_lo:y_hi]).astype(np.uint8)
+            sub_num, _, _, _ = cv2.connectedComponentsWithStats(sub_mask, connectivity=8)
+            n_sub = sub_num - 1
+            if n_sub <= 0:
+                continue
+
+            med_span_s = 0.0
+            max_last_ts = -1.0
+            has_cleared = False
+            if plan_grid.obs_span_20 is not None and plan_grid.obs_last_ts_20 is not None:
+                med_span_s = float(np.median(plan_grid.obs_span_20[bx, by]))
+                max_last_ts = float(np.max(plan_grid.obs_last_ts_20[bx, by]))
+            if plan_grid.obs_cleared_20 is not None:
+                has_cleared = bool(np.any(plan_grid.obs_cleared_20[bx, by] > 0))
+
+            if not (n_sub >= 2 or med_span_s < plan_grid.static_confirm_span_s or has_cleared):
+                continue
+
+            if max_last_ts >= 0.0 and now > 0.0:
+                age_since_seen = now - max_last_ts
+                need_wait = self.recheck_fragment_wait_s if n_sub >= 2 else self.recheck_wait_s
+                if age_since_seen < need_wait:
+                    continue
+
+            out.append((bx, by))
+        return out
+
+    def _has_line_of_sight_to_barrier(
+        self, plan_grid: PlanningGrid, x0: float, y0: float, x1: float, y1: float
+    ) -> bool:
+        ix0, iy0 = plan_grid.world_to_idx(x0, y0)
+        ix1, iy1 = plan_grid.world_to_idx(x1, y1)
+        cells = _bresenham_cells(ix0, iy0, ix1, iy1)
+        # Poslední 3 buňky tvoří samotný ověřovaný zátaras a jeho nejbližší okolí
+        for ix, iy in cells[:-3]:
+            if not plan_grid.in_bounds(ix, iy) or plan_grid.obs_20[ix, iy]:
+                return False
+        return True
+
+    def _find_recheck_viewpoint(
+        self,
+        plan_grid: PlanningGrid,
+        bx_arr: np.ndarray,
+        by_arr: np.ndarray,
+        wave_dist: np.ndarray,
+    ) -> Optional[Tuple[int, int, float, float, float, float, float]]:
+        fx = plan_grid.origin_x + (float(np.mean(bx_arr)) + 0.5) * plan_grid.res_m
+        fy = plan_grid.origin_y + (float(np.mean(by_arr)) + 0.5) * plan_grid.res_m
+
+        st = plan_grid.state_20
+        ux_sum, uy_sum = 0.0, 0.0
+        for ix, iy in zip(bx_arr, by_arr):
+            for dx in range(-5, 6):
+                for dy in range(-5, 6):
+                    nx, ny = int(ix) + dx, int(iy) + dy
+                    if not plan_grid.in_bounds(nx, ny):
+                        continue
+                    if st[nx, ny] == STATE_UNKNOWN and plan_grid.within_limit[nx, ny]:
+                        ux_sum += dx
+                        uy_sum += dy
+                    elif st[nx, ny] in (STATE_FREE, STATE_ROUGH):
+                        ux_sum -= dx * 0.5
+                        uy_sum -= dy * 0.5
+
+        u_norm = math.hypot(ux_sum, uy_sum)
+        if u_norm < 1e-6:
+            return None
+        base_dir = math.atan2(-uy_sum / u_norm, -ux_sum / u_norm)
+
+        best = None
+        best_cost = float("inf")
+        min_clr = min(self.viewpoint_clearance_m, 0.38)
+        for d_vp in (2.5, 2.0, 1.5, 3.0, 1.1):
+            for deg in (0.0, -20.0, 20.0, -45.0, 45.0):
+                ang = base_dir + math.radians(deg)
+                vx = fx + d_vp * math.cos(ang)
+                vy = fy + d_vp * math.sin(ang)
+                vix, viy = plan_grid.world_to_idx(vx, vy)
+                if not plan_grid.in_bounds(vix, viy):
+                    continue
+                if not plan_grid.cspace_free[vix, viy] or float(plan_grid.dist_m[vix, viy]) < min_clr:
+                    continue
+                wd = float(wave_dist[vix, viy])
+                if not math.isfinite(wd):
+                    continue
+                wvx, wvy = plan_grid.idx_to_world(vix, viy)
+                if not self._has_line_of_sight_to_barrier(plan_grid, wvx, wvy, fx, fy):
+                    continue
+                cost = wd + 0.015 * abs(deg)
+                if cost < best_cost:
+                    best_cost = cost
+                    vyaw = math.atan2(fy - wvy, fx - wvx)
+                    best = (vix, viy, wvx, wvy, vyaw, fx, fy)
+            if best is not None:
+                return best
+        return best
+
     def select_next_target(
         self,
         plan_grid: PlanningGrid,
@@ -527,7 +713,7 @@ class FrontierExplorer:
         Vybere nejlepší další pozorovací bod frontieru a vrátí `(FrontierTarget | None, počet_dosažitelných_shluků)`.
         """
         clusters = self.detect_frontier_clusters(plan_grid, now=now)
-        if not clusters:
+        if not clusters and not self.enable_barrier_recheck:
             return None, 0
 
         rix, riy = plan_grid.world_to_idx(robot_x, robot_y)
@@ -588,6 +774,39 @@ class FrontierExplorer:
                     is_boundary=is_boundary,
                     score=score,
                 )
+
+        if best_target is None and self.enable_barrier_recheck:
+            barriers = self.detect_suspicious_barriers(plan_grid, now=now)
+            recheck_best = None
+            recheck_score = float("inf")
+            recheck_cnt = 0
+            for bid, (bx_arr, by_arr) in enumerate(barriers):
+                rvp = self._find_recheck_viewpoint(plan_grid, bx_arr, by_arr, wave_dist)
+                if rvp is None:
+                    continue
+                recheck_cnt += 1
+                vix, viy, vx, vy, vyaw, fx, fy = rvp
+                d_path = float(wave_dist[vix, viy])
+                if d_path < recheck_score:
+                    recheck_score = d_path
+                    path_xy = self._reconstruct_path(plan_grid, parent, start_cell, (vix, viy))
+                    path_xy = self._apply_keep_right_offset(plan_grid, path_xy)
+                    recheck_best = FrontierTarget(
+                        cluster_id=10000 + bid,
+                        viewpoint_x=vx,
+                        viewpoint_y=vy,
+                        viewpoint_yaw_rad=vyaw,
+                        frontier_x=fx,
+                        frontier_y=fy,
+                        gain_cells=len(bx_arr),
+                        path_dist_m=d_path,
+                        path_xy=path_xy,
+                        is_boundary=True,
+                        score=d_path,
+                        is_recheck=True,
+                    )
+            if recheck_best is not None:
+                return recheck_best, recheck_cnt
 
         return best_target, reachable_count
 

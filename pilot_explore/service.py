@@ -182,9 +182,15 @@ class ExplorePilotService:
         scan_on_start = bool(cfg.get("scan_on_start", True))
         enable_scan_matching = bool(cfg.get("enable_scan_matching", True))
         keep_right = bool(cfg.get("keep_right", True))
+        static_confirm_span_s = float(cfg.get("static_confirm_span_s", 20.0))
 
         self.pose_tracker.reset()
-        self.grid_map = TraversabilityGridMap(radius_m=self.radius_m, cell_size_m=cell_size_m, pad_m=12.0)
+        self.grid_map = TraversabilityGridMap(
+            radius_m=self.radius_m,
+            cell_size_m=cell_size_m,
+            pad_m=12.0,
+            static_confirm_span_s=static_confirm_span_s,
+        )
         self.grid_map.mark_robot_footprint_free(0.0, 0.0)
         self.planner = FrontierExplorer(
             radius_m=self.radius_m,
@@ -553,6 +559,7 @@ class ExplorePilotService:
             frame.cls_grid,
             roughness_mm=frame.roughness_mm,
             protect_old_walls=protect_old,
+            now_s=now,
         )
 
     def _planning_loop(self) -> None:
@@ -668,6 +675,8 @@ class ExplorePilotService:
 
                     if out.event == "BLACKLIST_TARGET" and tgt is not None and self.planner is not None:
                         self.planner.blacklist_region(tgt.frontier_x, tgt.frontier_y, radius_m=1.2, now=now)
+                        if tgt.is_recheck:
+                            self.planner.mark_rechecked(tgt.frontier_x, tgt.frontier_y, radius_m=1.6, now=now)
                         with self._lock:
                             self._current_target = None
                         self._force_replan_event.set()

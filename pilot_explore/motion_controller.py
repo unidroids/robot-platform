@@ -571,7 +571,9 @@ class ExploreMotionController:
                 if self._dwell_start_ts is None:
                     self._dwell_start_ts = now
                 elapsed = now - self._dwell_start_ts
-                self.nav_info = f"Skenuji hranici ({elapsed:.1f} s)"
+                self.nav_info = (
+                    f"Ověřuji zátaras ({elapsed:.1f} s)" if target.is_recheck else f"Skenuji hranici ({elapsed:.1f} s)"
+                )
                 if elapsed >= 1.3:
                     # Pokud frontier po dotočení stále existuje, zařadíme oblast na blacklist
                     self._dwell_start_ts = None

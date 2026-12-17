@@ -996,7 +996,7 @@ class TestScanToMapLocalization(unittest.TestCase):
     def test_local_matcher_1d_corridor_observability_vs_2d_junction(self):
         # 1) Rovná chodba otočená o 35°: koriguje příčnou chybu + yaw, ale podélnou složku nechá na pokoji
         theta = math.radians(35.0)
-        gmap = self._build_corridor_map(theta_rad=theta, t_junction=False, n_frames=36, age_pad_frames=65)
+        gmap = self._build_corridor_map(theta_rad=theta, t_junction=False, n_frames=55, age_pad_frames=65)
         obs_fn = self._corridor_obs_fn(theta_rad=theta, t_junction=False)
 
         c = math.cos(theta)
@@ -1230,6 +1230,117 @@ class TestKeepRightNavigation(unittest.TestCase):
         out = ctrl.step(1.0, pose, obstacle_m=3.0, target=None, frontiers_remaining=0, home_path=[], plan_grid=plan, frames_integrated=1)
         self.assertEqual(out.nav_state, NAV_INIT_SCAN)
         self.assertGreater(out.left_cms, out.right_cms)
+
+
+class TestTemporalPersistenceAndRecheck(unittest.TestCase):
+    def test_20s_temporal_persistence_caps_near_walker_and_promotes_static_wall(self):
+        gmap = TraversabilityGridMap(radius_m=10.0, cell_size_m=0.10, pad_m=2.0, static_confirm_span_s=20.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+
+        # 1) Blízký chodec na x=1.55 m (hluboko pod starým prahem 2.8 m!) po dobu 3 s (10 snímků):
+        #    log_odds_3d musí mít strop <= 1.80 (nikoliv 4.0) a zmizet při průhledu do x=4.55 m
+        cls_walk = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_walk[60 + 15, 58:63] = CellClass.OBSTACLE  # x=1.55 m, y in [-0.2, +0.3]
+        for k in range(10):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_walk, now_s=1.0 + 0.3 * k)
+        w_idx = gmap.world_to_idx_10(1.55, 0.05)
+        self.assertEqual(int(gmap.cell_state[w_idx]), STATE_OBSTACLE_3D)
+        self.assertLessEqual(float(gmap.log_odds_3d[w_idx]), 1.81)
+
+        cls_clear = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_clear[60 + 45, 53:68] = CellClass.OBSTACLE
+        for k in range(2):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_clear, now_s=5.0 + 0.2 * k)
+        self.assertEqual(int(gmap.cell_state[w_idx]), STATE_UNKNOWN)
+        self.assertGreaterEqual(int(gmap.obs_cleared_count[w_idx]), 1)
+        self.assertLess(float(gmap.obs_first_ts[w_idx]), 0.0)
+
+        # 2) Zavřené dveře na stejném místě (obs_cleared_count >= 1) viděné přes > 20 s:
+        #    zůstanou semi-statické (log_odds_3d <= 2.20) a scan_matcher je vyřadí z kotev
+        for t in (10.0, 15.0, 22.0, 28.0, 35.0):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_walk, now_s=t)
+        self.assertEqual(int(gmap.cell_state[w_idx]), STATE_OBSTACLE_3D)
+        self.assertLessEqual(float(gmap.log_odds_3d[w_idx]), 2.21)
+
+        # 3) Pravá statická zeď na x=2.55 m (obs_cleared_count == 0) viděná >= 20 s dosáhne plné jistoty > 2.5
+        cls_wall = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        cls_wall[60 + 25, 45:76] = CellClass.OBSTACLE
+        for k, t in enumerate((1.0, 2.0, 5.0, 12.0, 22.0, 23.0, 24.0)):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_wall, now_s=t)
+        st_idx = gmap.world_to_idx_10(2.55, 1.05)
+        self.assertEqual(int(gmap.cell_state[st_idx]), STATE_OBSTACLE_3D)
+        self.assertGreater(float(gmap.log_odds_3d[st_idx]), 2.5)
+        self.assertEqual(int(gmap.obs_cleared_count[st_idx]), 0)
+
+        # Ověření vyloučení semi-statické buňky ze ScanToMapMatcher._build_local_dist_crop
+        for _ in range(10):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8), now_s=36.0)
+        wc, xlo, ylo, dm = ScanToMapMatcher._build_local_dist_crop(gmap, 0.0, 0.0, window_m=4.0, min_age_frames=2)
+        self.assertGreater(wc, 10)
+        self.assertGreater(float(dm[w_idx[0] - xlo, w_idx[1] - ylo]), 0.5)
+        self.assertAlmostEqual(float(dm[st_idx[0] - xlo, st_idx[1] - ylo]), 0.0, places=3)
+
+    def test_fragmented_01_25_08_corridor_blockage_triggers_recheck_while_solid_wall_does_not(self):
+        # 1) Chodba s rozptýleným děravým zátarasem (případ 01-25-08) a UNKNOWN za ním:
+        #    běžné frontiery neexistují -> select_next_target vybere cílený re-check
+        gmap = TraversabilityGridMap(radius_m=12.0, cell_size_m=0.10, pad_m=2.0)
+        gmap.mark_robot_footprint_free(0.0, 0.0)
+        cls_base = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for rx in (0.0, 2.0):
+            cls_scan = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+            for ix in range(K_GRID_N):
+                xw = rx + (-6.0 + (ix + 0.5) * 0.10)
+                for iy in range(K_GRID_N):
+                    yw = -6.0 + (iy + 0.5) * 0.10
+                    if -1.5 <= xw <= 5.2 and abs(yw) <= 1.8:
+                        if abs(yw) >= 1.35 or xw <= -1.0:
+                            cls_scan[ix, iy] = CellClass.OBSTACLE
+                        elif xw <= 4.35:
+                            cls_scan[ix, iy] = CellClass.SMOOTH
+            for _ in range(3):
+                gmap.integrate_surface_patch(rx, 0.0, 0.0, cls_scan, now_s=2.0)
+
+        # Nespojité červené shluky chodce napříč chodbou v x ~ 4.4..4.6 m s mezerami
+        cls_frag = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for x_off in (44, 45):
+            cls_frag[60 + x_off, 48:52] = CellClass.OBSTACLE
+            cls_frag[60 + x_off, 55:59] = CellClass.OBSTACLE
+            cls_frag[60 + x_off, 62:66] = CellClass.OBSTACLE
+            cls_frag[60 + x_off, 69:73] = CellClass.OBSTACLE
+        for _ in range(3):
+            gmap.integrate_surface_patch(0.0, 0.0, 0.0, cls_frag, now_s=4.0)
+
+        plan = gmap.build_planning_grid(hard_radius_m=0.36)
+        fe = FrontierExplorer(radius_m=12.0)
+        tgt, cnt = fe.select_next_target(plan, 0.0, 0.0, 0.0, now=25.0)
+        self.assertIsNotNone(tgt)
+        self.assertTrue(tgt.is_recheck)
+        self.assertGreaterEqual(cnt, 1)
+        self.assertGreater(tgt.frontier_x, 4.0)
+
+        fe.mark_rechecked(tgt.frontier_x, tgt.frontier_y, radius_m=1.6, now=26.0)
+        tgt2, cnt2 = fe.select_next_target(plan, 0.0, 0.0, 0.0, now=27.0)
+        self.assertIsNone(tgt2)
+        self.assertEqual(cnt2, 0)
+
+        # 2) Souvislá pevná čelní zeď od kraje ke kraji (bez mezer) spojená s bočními stěnami re-check nespouští
+        gmap_solid = TraversabilityGridMap(radius_m=12.0, cell_size_m=0.10, pad_m=2.0)
+        gmap_solid.mark_robot_footprint_free(0.0, 0.0)
+        cls_solid = np.zeros((K_GRID_N, K_GRID_N), dtype=np.uint8)
+        for ix in range(K_GRID_N):
+            xb = -6.0 + (ix + 0.5) * 0.10
+            for iy in range(K_GRID_N):
+                yb = -6.0 + (iy + 0.5) * 0.10
+                if -1.5 <= xb <= 5.2 and abs(yb) <= 1.8:
+                    if abs(yb) >= 1.35 or xb <= -1.0 or xb >= 4.4:
+                        cls_solid[ix, iy] = CellClass.OBSTACLE
+                    else:
+                        cls_solid[ix, iy] = CellClass.SMOOTH
+        for _ in range(4):
+            gmap_solid.integrate_surface_patch(0.0, 0.0, 0.0, cls_solid, now_s=2.0)
+        plan_solid = gmap_solid.build_planning_grid(hard_radius_m=0.36)
+        fe_solid = FrontierExplorer(radius_m=12.0)
+        self.assertEqual(len(fe_solid.detect_suspicious_barriers(plan_solid, now=25.0)), 0)
 
 
 if __name__ == "__main__":

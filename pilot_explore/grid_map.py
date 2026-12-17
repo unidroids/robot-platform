@@ -33,6 +33,9 @@ STATE_OBSTACLE_3D = 4
 STATE_OUTSIDE_LIMIT = 5
 
 STATIC_WALL_LOG_ODDS = 1.65
+TEMP_OBS_LOG_ODDS_CAP = 1.80
+SEMI_STATIC_LOG_ODDS_CAP = 2.20
+DEFAULT_STATIC_CONFIRM_SPAN_S = 20.0
 
 
 @dataclass
@@ -48,6 +51,10 @@ class PlanningGrid:
     dist_m: np.ndarray         # (size, size) float32
     cost_20: np.ndarray        # (size, size) float32
     within_limit: np.ndarray   # (size, size) bool
+    obs_span_20: Optional[np.ndarray] = None
+    obs_last_ts_20: Optional[np.ndarray] = None
+    obs_cleared_20: Optional[np.ndarray] = None
+    static_confirm_span_s: float = DEFAULT_STATIC_CONFIRM_SPAN_S
 
     def world_to_idx(self, x_m: float, y_m: float) -> Tuple[int, int]:
         ix = int(math.floor((x_m - self.origin_x) / self.res_m))
@@ -76,10 +83,17 @@ class TraversabilityGridMap:
     Osy: +X vpřed při startu, +Y vlevo (pravotočivé FLU).
     """
 
-    def __init__(self, radius_m: float = 50.0, cell_size_m: float = 0.10, pad_m: float = 12.0) -> None:
+    def __init__(
+        self,
+        radius_m: float = 50.0,
+        cell_size_m: float = 0.10,
+        pad_m: float = 12.0,
+        static_confirm_span_s: float = DEFAULT_STATIC_CONFIRM_SPAN_S,
+    ) -> None:
         self.radius_m = float(radius_m)
         self.cell_size_m = float(cell_size_m)
         self.pad_m = float(pad_m)
+        self.static_confirm_span_s = float(static_confirm_span_s)
 
         # Zajistíme sudý počet 10cm buněk pro přesný 2x2 downsampling na 20 cm
         n_raw = int(round(2.0 * (self.radius_m + self.pad_m) / self.cell_size_m))
@@ -96,6 +110,10 @@ class TraversabilityGridMap:
         self.roughness_cost = np.zeros((self.N, self.N), dtype=np.uint8)
         self.roughness_min_range_m = np.full((self.N, self.N), np.inf, dtype=np.float32)
         self.wall_first_frame = np.zeros((self.N, self.N), dtype=np.int32)
+        self.obs_first_ts = np.full((self.N, self.N), -1.0, dtype=np.float32)
+        self.obs_last_ts = np.full((self.N, self.N), -1.0, dtype=np.float32)
+        self.obs_cleared_count = np.zeros((self.N, self.N), dtype=np.uint16)
+        self._synthetic_time_s: float = 0.0
 
         # Předpočítaná maska kruhového limitu
         coords = self.origin_x + (np.arange(self.N, dtype=np.float32) + 0.5) * self.cell_size_m
@@ -209,7 +227,8 @@ class TraversabilityGridMap:
         if protect_old_walls and np.any(carve_m):
             wff = self.wall_first_frame[cx, cy]
             old_static = (
-                (self.log_odds_3d[cx, cy] >= 2.0)
+                (self.log_odds_3d[cx, cy] >= STATIC_WALL_LOG_ODDS)
+                & (self.obs_cleared_count[cx, cy] == 0)
                 & (wff > 0)
                 & ((self.frames_integrated + 1 - wff) >= min_old_wall_age_frames)
             )
@@ -217,7 +236,15 @@ class TraversabilityGridMap:
         if np.any(carve_m):
             ccx = cx[carve_m]
             ccy = cy[carve_m]
+            was_obs = self.log_odds_3d[ccx, ccy] >= 0.85
             self.log_odds_3d[ccx, ccy] = np.maximum(-1.5, self.log_odds_3d[ccx, ccy] - 0.75)
+            cleared_now = was_obs & (self.log_odds_3d[ccx, ccy] < 0.85)
+            if np.any(cleared_now):
+                clx = ccx[cleared_now]
+                cly = ccy[cleared_now]
+                self.obs_cleared_count[clx, cly] = np.minimum(65535, self.obs_cleared_count[clx, cly] + 1)
+                self.obs_first_ts[clx, cly] = -1.0
+                self.obs_last_ts[clx, cly] = -1.0
             self._reclassify_cells(ccx, ccy)
 
     def integrate_surface_patch(
@@ -230,11 +257,19 @@ class TraversabilityGridMap:
         max_ground_range_m: float = 2.5,
         max_roughness_range_m: float = 2.0,
         protect_old_walls: bool = False,
+        now_s: Optional[float] = None,
     ) -> None:
         """
         Vektorově promítne 120×120 neinflovaný lokální `SurfacePatch` do globální 10cm mapy.
         Buňky `UNKNOWN` (0) se ignorují (striktní pravidlo potvrzení země).
         """
+        if now_s is not None:
+            t_now = float(now_s)
+            self._synthetic_time_s = max(self._synthetic_time_s, t_now)
+        else:
+            self._synthetic_time_s += 0.12
+            t_now = self._synthetic_time_s
+
         cls_arr = np.asarray(cls_grid, dtype=np.uint8)
         self._carve_dynamic_obstacles(
             pose_x, pose_y, pose_yaw_rad, cls_arr, protect_old_walls=protect_old_walls
@@ -290,10 +325,12 @@ class TraversabilityGridMap:
             u_free = np.unique(flat_idx[m_free])
             ufx, ufy = u_free // self.N, u_free % self.N
             self.log_odds_trav[ufx, ufy] = np.clip(self.log_odds_trav[ufx, ufy] - 0.45, -4.0, 4.0)
+            was_obs_f = self.log_odds_3d[ufx, ufy] >= 0.85
             if protect_old_walls:
                 wff = self.wall_first_frame[ufx, ufy]
                 old_static = (
-                    (self.log_odds_3d[ufx, ufy] >= 2.0)
+                    (self.log_odds_3d[ufx, ufy] >= STATIC_WALL_LOG_ODDS)
+                    & (self.obs_cleared_count[ufx, ufy] == 0)
                     & (wff > 0)
                     & ((self.frames_integrated + 1 - wff) >= 40)
                 )
@@ -301,6 +338,18 @@ class TraversabilityGridMap:
                 self.log_odds_3d[ufx, ufy] = np.clip(l3_dec, -4.0, 4.0)
             else:
                 self.log_odds_3d[ufx, ufy] = np.clip(self.log_odds_3d[ufx, ufy] - 0.25, -4.0, 4.0)
+
+            cleared_f = was_obs_f & (self.log_odds_3d[ufx, ufy] < 0.85)
+            if np.any(cleared_f):
+                cfx2 = ufx[cleared_f]
+                cfy2 = ufy[cleared_f]
+                self.obs_cleared_count[cfx2, cfy2] = np.minimum(65535, self.obs_cleared_count[cfx2, cfy2] + 1)
+                self.obs_first_ts[cfx2, cfy2] = -1.0
+                self.obs_last_ts[cfx2, cfy2] = -1.0
+            washed_f = (self.log_odds_3d[ufx, ufy] < 0.0) & (self.obs_first_ts[ufx, ufy] >= 0.0)
+            if np.any(washed_f):
+                self.obs_first_ts[ufx[washed_f], ufy[washed_f]] = -1.0
+                self.obs_last_ts[ufx[washed_f], ufy[washed_f]] = -1.0
 
             fx = gx[m_free]
             fy = gy[m_free]
@@ -339,19 +388,29 @@ class TraversabilityGridMap:
         if np.any(m_obs):
             obs_idx = flat_idx[m_obs]
             obs_lr = lr[m_obs]
-            far_m = obs_lr > 2.8
-            near_m = ~far_m
-            if np.any(far_m):
-                u_far = np.unique(obs_idx[far_m])
-                ufx, ufy = u_far // self.N, u_far % self.N
-                cur_l3 = self.log_odds_3d[ufx, ufy]
-                self.log_odds_3d[ufx, ufy] = np.where(cur_l3 < 1.8, np.minimum(1.8, cur_l3 + 0.50), cur_l3)
-                self._reclassify_cells(ufx, ufy)
-            if np.any(near_m):
-                u_near = np.unique(obs_idx[near_m])
-                unx, uny = u_near // self.N, u_near % self.N
-                self.log_odds_3d[unx, uny] = np.clip(self.log_odds_3d[unx, uny] + 0.65, -4.0, 4.0)
-                self._reclassify_cells(unx, uny)
+            u_obs, inv = np.unique(obs_idx, return_inverse=True)
+            min_lr_u = np.full(len(u_obs), np.inf, dtype=np.float32)
+            np.minimum.at(min_lr_u, inv, obs_lr)
+            inc = np.where(min_lr_u <= 2.8, 0.65, 0.50).astype(np.float32)
+
+            uox, uoy = u_obs // self.N, u_obs % self.N
+            first_ts = self.obs_first_ts[uox, uoy]
+            new_obs_m = first_ts < 0.0
+            if np.any(new_obs_m):
+                self.obs_first_ts[uox[new_obs_m], uoy[new_obs_m]] = t_now
+            self.obs_last_ts[uox, uoy] = t_now
+
+            span_s = np.maximum(0.0, t_now - self.obs_first_ts[uox, uoy])
+            cleared = self.obs_cleared_count[uox, uoy]
+            cap_l3 = np.where(
+                span_s < self.static_confirm_span_s,
+                TEMP_OBS_LOG_ODDS_CAP,
+                np.where(cleared > 0, SEMI_STATIC_LOG_ODDS_CAP, 4.0),
+            ).astype(np.float32)
+
+            cur_l3 = self.log_odds_3d[uox, uoy]
+            self.log_odds_3d[uox, uoy] = np.where(cur_l3 < cap_l3, np.minimum(cap_l3, cur_l3 + inc), cur_l3)
+            self._reclassify_cells(uox, uoy)
 
         self.frames_integrated += 1
 
@@ -430,6 +489,17 @@ class TraversabilityGridMap:
         cushion = np.clip((soft_radius_m - dist_m) / max(0.1, soft_radius_m - hard_radius_m), 0.0, 1.0)
         cost_20 = (1.0 + 3.5 * (cushion ** 2) + 0.02 * max_rough).astype(np.float32)
 
+        obs3d_10 = self.cell_state == STATE_OBSTACLE_3D
+        span_10 = np.where(
+            obs3d_10 & (self.obs_first_ts >= 0.0),
+            np.maximum(0.0, self.obs_last_ts - self.obs_first_ts),
+            0.0,
+        ).astype(np.float32)
+        last_10 = np.where(obs3d_10, self.obs_last_ts, -1.0).astype(np.float32)
+        obs_span_20 = np.max(span_10.reshape(n2, 2, n2, 2), axis=(1, 3))
+        obs_last_ts_20 = np.max(last_10.reshape(n2, 2, n2, 2), axis=(1, 3))
+        obs_cleared_20 = np.max(self.obs_cleared_count.reshape(n2, 2, n2, 2), axis=(1, 3))
+
         return PlanningGrid(
             res_m=res2,
             size=n2,
@@ -442,6 +512,10 @@ class TraversabilityGridMap:
             dist_m=dist_m,
             cost_20=cost_20,
             within_limit=within_limit,
+            obs_span_20=obs_span_20,
+            obs_last_ts_20=obs_last_ts_20,
+            obs_cleared_20=obs_cleared_20,
+            static_confirm_span_s=self.static_confirm_span_s,
         )
 
     def compute_stats(self) -> Dict[str, Any]:

@@ -83,8 +83,8 @@ void testCalibration() {
         ofs << "T 0 1 0 0\n";
         ofs << "T 0 0 1 0.96\n";
         ofs << "T 0 0 0 1\n";
-        ofs << "MASK_FRONT_X 0.23\n";
-        ofs << "MASK_X_MIN -0.70\n";
+        ofs << "MASK_FRONT_X 0.18\n";
+        ofs << "MASK_X_MIN -0.57\n";
         ofs << "MASK_Y_MIN -0.35\n";
         ofs << "MASK_Y_MAX 0.35\n";
     }
@@ -92,8 +92,8 @@ void testCalibration() {
     CHECK(loadRobotCalibration(tmp.string(), calib, 0.37));
     CHECK(std::fabs(calib.T_BL.t.x - 0.37) < 1e-6);
     CHECK(std::fabs(calib.T_BL.t.z - 0.96) < 1e-6);
-    CHECK(std::fabs(calib.mask_x_max_m - 0.60) < 1e-6);
-    CHECK(std::fabs(calib.mask_x_min_m - (-0.33)) < 1e-6);
+    CHECK(std::fabs(calib.mask_x_max_m - 0.55) < 1e-6);
+    CHECK(std::fabs(calib.mask_x_min_m - (-0.20)) < 1e-6);
 
     // Point on robot chassis should be masked; ceiling above 1.40 m must NOT be masked.
     CHECK(calib.isInSelfMask({0.10, 0.0, 0.80}));

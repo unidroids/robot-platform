@@ -21,17 +21,17 @@ struct RobotLidarCalibration {
     double lidar_offset_y_m = 0.0;
 
     // Robot chassis self-mask in frame B (CoR) [m].
-    // Default shifted from CALIBRATION_V1 (front +0.23, x_min -0.70) by +0.37 m.
+    // Default shifted from CALIBRATION_V1 (front +0.18, x_min -0.57) by +0.37 m -> 70 x 75 cm footprint.
     // Note: points with z > mask_z_max_m (ceilings, bridges) are NOT masked as chassis so ICP can use them.
-    double mask_x_min_m = -0.33;
-    double mask_x_max_m =  0.60;
+    double mask_x_min_m = -0.20;
+    double mask_x_max_m =  0.55;
     double mask_y_min_m = -0.35;
     double mask_y_max_m =  0.35;
     double mask_z_min_m = -0.20;
     double mask_z_max_m =  1.40;
 
     // Upper protective roll-bar arching in front of/above the LiDAR (frame B [m]).
-    // Keeps lower obstacle detection (z < 1.05 m) intact right up to mask_x_max_m (0.60 m).
+    // Keeps lower obstacle detection (z < 1.05 m) intact right up to mask_x_max_m (0.55 m).
     bool   upper_mask_enabled = true;
     double upper_mask_x_max_m =  0.88;  // +0.51 m ahead of L2 in frame C (measured bar <= 0.84 m)
     double upper_mask_y_min_m = -0.22;
@@ -82,7 +82,7 @@ inline bool loadRobotCalibration(const std::string& path,
     double rows[4][4]{};
     int row_idx = 0;
     bool have_c_mask_front = false, have_c_mask_xmin = false;
-    double c_mask_front = 0.23, c_mask_xmin = -0.70;
+    double c_mask_front = 0.18, c_mask_xmin = -0.57;
     double c_mask_ymin = -0.35, c_mask_ymax = 0.35;
     bool have_upper_front = false;
     double c_upper_front = 0.51;

@@ -55,6 +55,10 @@ class PlanningGrid:
     obs_last_ts_20: Optional[np.ndarray] = None
     obs_cleared_20: Optional[np.ndarray] = None
     static_confirm_span_s: float = DEFAULT_STATIC_CONFIRM_SPAN_S
+    state_10: Optional[np.ndarray] = None
+    res_10: float = 0.10
+    origin_x_10: float = 0.0
+    origin_y_10: float = 0.0
 
     def world_to_idx(self, x_m: float, y_m: float) -> Tuple[int, int]:
         ix = int(math.floor((x_m - self.origin_x) / self.res_m))
@@ -138,10 +142,17 @@ class TraversabilityGridMap:
         iy = int(math.floor((y_m - self.origin_y) / self.cell_size_m))
         return ix, iy
 
-    def mark_robot_footprint_free(self, pose_x: float, pose_y: float, radius_m: float = 0.48) -> None:
-        """Označí podklad bezprostředně pod koly při startu jako potvrzeně sjízdný."""
+    def mark_robot_footprint_free(
+        self,
+        pose_x: float,
+        pose_y: float,
+        radius_m: float = 0.48,
+        yaw_rad: float = 0.0,
+    ) -> None:
+        """Označí podklad pod koly a orientovaným půdorysem 70 × 75 cm jako potvrzeně sjízdný."""
         ix0, iy0 = self.world_to_idx_10(pose_x, pose_y)
-        r_cells = int(math.ceil(radius_m / self.cell_size_m)) + 1
+        bound_r = max(float(radius_m), math.hypot(0.57, 0.37))
+        r_cells = int(math.ceil(bound_r / self.cell_size_m)) + 1
         x_lo = max(0, ix0 - r_cells)
         x_hi = min(self.N, ix0 + r_cells + 1)
         y_lo = max(0, iy0 - r_cells)
@@ -151,18 +162,66 @@ class TraversabilityGridMap:
         xs = self.origin_x + (np.arange(x_lo, x_hi, dtype=np.float32) + 0.5) * self.cell_size_m
         ys = self.origin_y + (np.arange(y_lo, y_hi, dtype=np.float32) + 0.5) * self.cell_size_m
         gxx, gyy = np.meshgrid(xs, ys, indexing="ij")
-        mask = np.hypot(gxx - pose_x, gyy - pose_y) <= radius_m
+        dx = gxx - pose_x
+        dy = gyy - pose_y
+        cy = math.cos(yaw_rad)
+        sy = math.sin(yaw_rad)
+        lx = cy * dx + sy * dy
+        ly = -sy * dx + cy * dy
+        in_rect = (lx >= -0.22) & (lx <= 0.57) & (ly >= -0.37) & (ly <= 0.37)
+        mask = (np.hypot(dx, dy) <= float(radius_m)) | in_rect
         sub_state = self.cell_state[x_lo:x_hi, y_lo:y_hi]
         sub_lt = self.log_odds_trav[x_lo:x_hi, y_lo:y_hi]
         sub_l3 = self.log_odds_3d[x_lo:x_hi, y_lo:y_hi]
         sub_rc = self.roughness_cost[x_lo:x_hi, y_lo:y_hi]
         sub_rr = self.roughness_min_range_m[x_lo:x_hi, y_lo:y_hi]
-        apply_m = mask & (sub_state != STATE_OUTSIDE_LIMIT)
+        protected = (
+            (sub_state == STATE_OUTSIDE_LIMIT)
+            | (sub_state == STATE_OBSTACLE_3D)
+            | (sub_state == STATE_TERRAIN_HAZARD)
+        )
+        apply_m = mask & (~protected)
         sub_lt[apply_m] = np.maximum(-4.0, sub_lt[apply_m] - 1.5)
         sub_l3[apply_m] = np.maximum(-4.0, sub_l3[apply_m] - 1.5)
         sub_state[apply_m] = STATE_FREE
         sub_rc[apply_m] = 0
         sub_rr[apply_m] = 0.0
+
+    def _mark_under_chassis_free(self, pose_x: float, pose_y: float, pose_yaw_rad: float) -> None:
+        """
+        Udrží buňky přímo pod fyzickým šasi robota (`UNKNOWN` ze self-masky) označené jako `FREE`,
+        aby robot nezanechával za sebou stín `UNKNOWN`. Nikdy nepřepisuje překážky ani hazardy.
+        """
+        ix0, iy0 = self.world_to_idx_10(pose_x, pose_y)
+        r_cells = int(math.ceil(0.65 / self.cell_size_m)) + 1
+        x_lo = max(0, ix0 - r_cells)
+        x_hi = min(self.N, ix0 + r_cells + 1)
+        y_lo = max(0, iy0 - r_cells)
+        y_hi = min(self.N, iy0 + r_cells + 1)
+        if x_lo >= x_hi or y_lo >= y_hi:
+            return
+        xs = self.origin_x + (np.arange(x_lo, x_hi, dtype=np.float32) + 0.5) * self.cell_size_m
+        ys = self.origin_y + (np.arange(y_lo, y_hi, dtype=np.float32) + 0.5) * self.cell_size_m
+        gxx, gyy = np.meshgrid(xs, ys, indexing="ij")
+        dx = gxx - pose_x
+        dy = gyy - pose_y
+        cy = math.cos(pose_yaw_rad)
+        sy = math.sin(pose_yaw_rad)
+        lx = cy * dx + sy * dy
+        ly = -sy * dx + cy * dy
+        in_chassis = (lx >= -0.18) & (lx <= 0.52) & (ly >= -0.32) & (ly <= 0.32)
+
+        sub_state = self.cell_state[x_lo:x_hi, y_lo:y_hi]
+        sub_lt = self.log_odds_trav[x_lo:x_hi, y_lo:y_hi]
+        sub_rc = self.roughness_cost[x_lo:x_hi, y_lo:y_hi]
+        sub_rr = self.roughness_min_range_m[x_lo:x_hi, y_lo:y_hi]
+        sub_within = self.within_limit_10[x_lo:x_hi, y_lo:y_hi]
+        apply_m = in_chassis & (sub_state == STATE_UNKNOWN) & sub_within
+        if np.any(apply_m):
+            sub_lt[apply_m] = np.minimum(sub_lt[apply_m], -1.0)
+            sub_state[apply_m] = STATE_FREE
+            sub_rc[apply_m] = 0
+            sub_rr[apply_m] = 0.0
 
     def _carve_dynamic_obstacles(
         self,
@@ -412,6 +471,7 @@ class TraversabilityGridMap:
             self.log_odds_3d[uox, uoy] = np.where(cur_l3 < cap_l3, np.minimum(cap_l3, cur_l3 + inc), cur_l3)
             self._reclassify_cells(uox, uoy)
 
+        self._mark_under_chassis_free(pose_x, pose_y, pose_yaw_rad)
         self.frames_integrated += 1
 
     def _reclassify_cells(
@@ -447,7 +507,7 @@ class TraversabilityGridMap:
             cur = self.cell_state[rx, ry]
             self.cell_state[rx, ry] = np.where(cur == STATE_FREE, STATE_ROUGH, cur)
 
-    def build_planning_grid(self, hard_radius_m: float = 0.38, soft_radius_m: float = 0.95) -> PlanningGrid:
+    def build_planning_grid(self, hard_radius_m: float = 0.34, soft_radius_m: float = 0.90) -> PlanningGrid:
         """
         Vytvoří plánovací 20cm C-space mřížku worst-case downsamplingem 2×2 z 10cm mapy.
         Zabraňuje dvojité inflaci, protože vstupní `SurfacePatch` je neinflovaný.
@@ -516,6 +576,10 @@ class TraversabilityGridMap:
             obs_last_ts_20=obs_last_ts_20,
             obs_cleared_20=obs_cleared_20,
             static_confirm_span_s=self.static_confirm_span_s,
+            state_10=self.cell_state.copy(),
+            res_10=self.cell_size_m,
+            origin_x_10=self.origin_x,
+            origin_y_10=self.origin_y,
         )
 
     def compute_stats(self) -> Dict[str, Any]:

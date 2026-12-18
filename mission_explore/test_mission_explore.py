@@ -187,6 +187,61 @@ class TestMissionExploreWorkflow(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
         self.assertEqual(self.service.current_step, 4)
 
+    async def test_blocked_state_notifies_terminal_once(self):
+        self.service.start_mission()
+        for _ in range(40):
+            if self.service.current_step == 2:
+                break
+            await asyncio.sleep(0.1)
+        self.service.on_button_pressed("radius_20")
+        for _ in range(40):
+            if self.service.current_step == 4:
+                break
+            await asyncio.sleep(0.1)
+
+        cmds_before = len(self.mocks["TERMINAL"].received_cmds)
+        self.mocks["PILOT-EXPLORE"].response_map["STATUS"] = json.dumps({
+            "state": "RUNNING",
+            "nav_state": "BLOCKED",
+            "nav_info": "Zablokovaná cesta – čekám na uvolnění",
+            "explored_area_m2": 50.0,
+            "explored_ratio": 0.04,
+            "frontiers_count": 2,
+            "distance_from_start_m": 3.0,
+            "radius_limit_m": 20.0,
+            "loc_source": "LIDAR_ODO+F9R",
+        })
+        for _ in range(40):
+            if self.service.state_name == "STEP_4_EXPLORE_BLOCKED":
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual(self.service.state_name, "STEP_4_EXPLORE_BLOCKED")
+
+        # Počkáme několik dalších cyklů, nesmí opakovaně pípat
+        await asyncio.sleep(1.3)
+        after_cmds = self.mocks["TERMINAL"].received_cmds[cmds_before:]
+        self.assertTrue(any("Explore - Zablokovaná cesta" in c for c in after_cmds))
+        bark_cnt = sum(1 for c in after_cmds if '"barking"' in c or "'barking'" in c or "barking" in c)
+        self.assertEqual(bark_cnt, 1, f"Očekáváno přesně jedno zvukové upozornění: {after_cmds}")
+
+        # Po uvolnění cesty se stav vrátí zpět na EXPLORING
+        self.mocks["PILOT-EXPLORE"].response_map["STATUS"] = json.dumps({
+            "state": "RUNNING",
+            "nav_state": "EXPLORING",
+            "nav_info": "Průzkum frontieru",
+            "explored_area_m2": 52.0,
+            "explored_ratio": 0.041,
+            "frontiers_count": 2,
+            "distance_from_start_m": 3.1,
+            "radius_limit_m": 20.0,
+            "loc_source": "LIDAR_ODO+F9R",
+        })
+        for _ in range(40):
+            if self.service.state_name == "STEP_4_EXPLORING":
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual(self.service.state_name, "STEP_4_EXPLORING")
+
 
 class TestMissionExploreTCP(unittest.TestCase):
     @classmethod

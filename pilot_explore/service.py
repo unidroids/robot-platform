@@ -400,13 +400,13 @@ class ExplorePilotService:
         return d_cm / 100.0
 
     def _effective_obstacle_m(self, now: float) -> float:
-        vals = []
-        if self._last_lidar_dist_ts > 0.0 and (now - self._last_lidar_dist_ts) <= 1.0 and self._lidar_distance_m >= 0.0:
-            # DISTANCE je od optického středu L2; přední nárazník je o MASK_FRONT_X (0.23 m) před L2
-            vals.append(max(0.0, self._lidar_distance_m - 0.23))
+        # Primárně přesný čelní pruh z SURFACE (|y| <= 0.35 m od x > 0.55 m)
         if self._last_surface_ts > 0.0 and (now - self._last_surface_ts) <= 1.0 and self._surface_corridor_m >= 0.0:
-            vals.append(self._surface_corridor_m)
-        return min(vals) if vals else -1.0
+            return self._surface_corridor_m
+        # Záložní DISTANCE (y ∈ [-60, +60] cm) jen při výpadku SURFACE; čelo obdélníku je +0.18 m před L2
+        if self._last_lidar_dist_ts > 0.0 and (now - self._last_lidar_dist_ts) <= 1.0 and self._lidar_distance_m >= 0.0:
+            return max(0.0, self._lidar_distance_m - 0.18)
+        return -1.0
 
     def _zmq_loop(self) -> None:
         ctx = zmq.Context.instance()
@@ -655,8 +655,14 @@ class ExplorePilotService:
                         f_cnt = self._frontiers_count
                         h_path = list(self._home_path)
                         pgrid = self._plan_grid
+                        latest_frame = self._latest_frame
                         frames_n = self.grid_map.frames_integrated if self.grid_map else 0
 
+                    cls_patch = (
+                        latest_frame.cls_grid
+                        if (latest_frame is not None and (now - self._last_surface_ts) <= 1.0)
+                        else None
+                    )
                     out = self.controller.step(
                         now=now,
                         pose=pose,
@@ -666,6 +672,7 @@ class ExplorePilotService:
                         home_path=h_path,
                         plan_grid=pgrid,
                         frames_integrated=frames_n,
+                        cls_patch=cls_patch,
                     )
                     left_cmd = out.left_cms
                     right_cmd = out.right_cms

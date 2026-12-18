@@ -402,6 +402,7 @@ class MissionExploreService:
         self.terminal.blink("#FFA500", 2.0, 3000)
         self._pushed_pilot_status = None
         self._pilot_state_event.clear()
+        prev_nav_state = ""
 
         # Krok 4: Monitorovací smyčka
         while self.running and not self._stop_requested:
@@ -481,13 +482,21 @@ class MissionExploreService:
                     self._stop_driving_services()
                     return
             else:
-                self._set_state(
-                    4,
-                    "STEP_4_EXPLORING",
-                    f"{nav_state} | {area_m2:.1f} m² ({ratio_pct:.1f}%) | front={f_cnt} | r={d_start:.1f}/{r_lim:.0f} m",
-                )
+                if nav_state == "BLOCKED":
+                    if prev_nav_state != "BLOCKED":
+                        self.terminal.blink("#FFA500", 2.0, 3000)
+                        self.terminal.sound("barking")
+                    self._set_state(4, "STEP_4_EXPLORE_BLOCKED", f"Zablokovaná cesta: {nav_info}")
+                    header_msg = "Explore - Zablokovaná cesta"
+                else:
+                    self._set_state(
+                        4,
+                        "STEP_4_EXPLORING",
+                        f"{nav_state} | {area_m2:.1f} m² ({ratio_pct:.1f}%) | front={f_cnt} | r={d_start:.1f}/{r_lim:.0f} m",
+                    )
+                    header_msg = f"Explore - {nav_state}"
                 self.terminal.show_message(
-                    header=f"Explore - {nav_state}",
+                    header=header_msg,
                     text=(
                         f"Plocha: {area_m2:.1f} m² ({ratio_pct:.1f} %) | Frontiery: {f_cnt}\n"
                         f"Vzdálenost: {d_start:.1f} / {r_lim:.0f} m | Lok.: {loc_src}\n"
@@ -511,6 +520,7 @@ class MissionExploreService:
                     self._stop_driving_services()
                     return
 
+            prev_nav_state = nav_state
             await asyncio.sleep(0.5)
 
     def _stop_active_run_services(self) -> None:

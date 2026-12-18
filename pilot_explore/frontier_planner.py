@@ -17,9 +17,11 @@ import cv2
 import numpy as np
 
 try:
+    from .footprint import RobotFootprint
     from .grid_map import PlanningGrid, STATE_FREE, STATE_OBSTACLE_3D, STATE_ROUGH, STATE_UNKNOWN
     from .pose_tracker import wrap_pi
 except (ImportError, ValueError):
+    from footprint import RobotFootprint
     from grid_map import PlanningGrid, STATE_FREE, STATE_OBSTACLE_3D, STATE_ROUGH, STATE_UNKNOWN
     from pose_tracker import wrap_pi
 
@@ -90,6 +92,7 @@ class FrontierExplorer:
         self.enable_barrier_recheck = bool(enable_barrier_recheck)
         self.recheck_wait_s = float(recheck_wait_s)
         self.recheck_fragment_wait_s = float(recheck_fragment_wait_s)
+        self.footprint = RobotFootprint()
         # Seznam dočasně zablokovaných oblastí (x_m, y_m, radius_m, expire_ts)
         self._blacklist: List[Tuple[float, float, float, float]] = []
         self._rechecked_regions: List[Tuple[float, float, float]] = []
@@ -299,6 +302,57 @@ class FrontierExplorer:
         pts.append(plan_grid.idx_to_world(path_cells[-1][0], path_cells[-1][1]))
         return pts
 
+    def _is_turnable_viewpoint(self, plan_grid: PlanningGrid, vx: float, vy: float, vyaw: float) -> bool:
+        """Ověří, že pozice má bezkolizní půdorys 70 × 75 cm a lze se z ní otočit o 180°."""
+        if plan_grid.state_10 is None:
+            vix, viy = plan_grid.world_to_idx(vx, vy)
+            return (
+                plan_grid.in_bounds(vix, viy)
+                and bool(plan_grid.cspace_free[vix, viy])
+                and float(plan_grid.dist_m[vix, viy]) >= 0.40
+            )
+        if not self.footprint.is_pose_free_on_grid(
+            plan_grid.state_10,
+            plan_grid.origin_x_10,
+            plan_grid.origin_y_10,
+            plan_grid.res_10,
+            vx,
+            vy,
+            vyaw,
+            allow_unknown=False,
+        ):
+            return False
+        turn_ok, _ = self.footprint.can_turn_180(plan_grid, vx, vy, vyaw, allow_unknown=False)
+        return turn_ok
+
+    def _validate_path_segments(
+        self,
+        plan_grid: PlanningGrid,
+        path_xy: List[Tuple[float, float]],
+        skip_first_m: float = 0.15,
+    ) -> bool:
+        """Ověří úseky naplánované trasy orientovaným obdélníkem nad 10cm mapou."""
+        if plan_grid.state_10 is None or len(path_xy) < 2:
+            return True
+        for i in range(len(path_xy) - 1):
+            x0, y0 = path_xy[i]
+            x1, y1 = path_xy[i + 1]
+            if not self.footprint.is_segment_free_on_grid(
+                plan_grid.state_10,
+                plan_grid.origin_x_10,
+                plan_grid.origin_y_10,
+                plan_grid.res_10,
+                x0,
+                y0,
+                x1,
+                y1,
+                step_m=0.12,
+                allow_unknown=False,
+                start_skip_m=(skip_first_m if i == 0 else 0.0),
+            ):
+                return False
+        return True
+
     def _has_line_of_sight(
         self, plan_grid: PlanningGrid, x0: float, y0: float, x1: float, y1: float
     ) -> bool:
@@ -415,13 +469,43 @@ class FrontierExplorer:
                 ix, iy = plan_grid.world_to_idx(sx, sy)
                 if not plan_grid.in_bounds(ix, iy) or not plan_grid.cspace_free[ix, iy]:
                     continue
-                if float(plan_grid.dist_m[ix, iy]) < 0.50:
+                if float(plan_grid.dist_m[ix, iy]) < 0.48:
                     continue
-                if self._has_line_of_sight(plan_grid, out_path[-1][0], out_path[-1][1], sx, sy) and self._has_line_of_sight(
-                    plan_grid, sx, sy, next_orig[0], next_orig[1]
+                if not (
+                    self._has_line_of_sight(plan_grid, out_path[-1][0], out_path[-1][1], sx, sy)
+                    and self._has_line_of_sight(plan_grid, sx, sy, next_orig[0], next_orig[1])
                 ):
-                    chosen = (sx, sy)
-                    break
+                    continue
+                if plan_grid.state_10 is not None:
+                    seg1_ok = self.footprint.is_segment_free_on_grid(
+                        plan_grid.state_10,
+                        plan_grid.origin_x_10,
+                        plan_grid.origin_y_10,
+                        plan_grid.res_10,
+                        out_path[-1][0],
+                        out_path[-1][1],
+                        sx,
+                        sy,
+                        step_m=0.12,
+                        allow_unknown=False,
+                        start_skip_m=(0.15 if i == 1 else 0.0),
+                    )
+                    seg2_ok = self.footprint.is_segment_free_on_grid(
+                        plan_grid.state_10,
+                        plan_grid.origin_x_10,
+                        plan_grid.origin_y_10,
+                        plan_grid.res_10,
+                        sx,
+                        sy,
+                        next_orig[0],
+                        next_orig[1],
+                        step_m=0.12,
+                        allow_unknown=False,
+                    )
+                    if not (seg1_ok and seg2_ok):
+                        continue
+                chosen = (sx, sy)
+                break
             out_path.append(chosen)
 
         out_path.append(path_xy[-1])
@@ -433,6 +517,8 @@ class FrontierExplorer:
         cx_arr: np.ndarray,
         cy_arr: np.ndarray,
         wave_dist: np.ndarray,
+        parent: Optional[np.ndarray] = None,
+        start_cell: Optional[Tuple[int, int]] = None,
     ) -> Optional[Tuple[int, int, float, float, float, float, float, bool]]:
         """
         Najde nejvhodnější dosažitelný pozorovací bod `(vx_idx, vy_idx, vx, vy, vyaw, fx, fy, is_boundary)` pro daný shluk frontierů.
@@ -503,35 +589,85 @@ class FrontierExplorer:
                         continue
                     if not any(self._has_line_of_sight(plan_grid, cand_x, cand_y, tx, ty) for tx, ty in los_targets):
                         continue
+                    vx_w, vy_w = plan_grid.idx_to_world(vix, viy)
+                    vyaw = (
+                        math.atan2(anchor_y - vy_w, anchor_x - vx_w)
+                        if math.hypot(anchor_x - vx_w, anchor_y - vy_w) > 0.1
+                        else base_angle
+                    )
+                    if not self._is_turnable_viewpoint(plan_grid, vx_w, vy_w, vyaw):
+                        continue
                     if wd < best_dist:
                         best_dist = wd
-                        vx_w, vy_w = plan_grid.idx_to_world(vix, viy)
-                        vyaw = (
-                            math.atan2(anchor_y - vy_w, anchor_x - vx_w)
-                            if math.hypot(anchor_x - vx_w, anchor_y - vy_w) > 0.1
-                            else base_angle
-                        )
                         best_cand = (vix, viy, vx_w, vy_w, vyaw, anchor_x, anchor_y, has_boundary)
                 if best_cand is not None:
                     break
             return best_cand
 
         cand = search_pass(
-            distances=(1.0, 0.7, 1.35, 0.4, 1.7),
+            distances=(1.0, 0.7, 1.35, 1.75, 2.2, 2.8, 3.5),
             angles_deg=(0.0, -25.0, 25.0, -55.0, 55.0, 180.0),
-            min_clearance_m=self.viewpoint_clearance_m,
+            min_clearance_m=min(self.viewpoint_clearance_m, 0.36),
             los_targets=((anchor_x, anchor_y),),
         )
         if cand is not None:
             return cand
 
-        # Záložní průchod pro úzké místnosti / dveře: uvolníme clearance k C-space hranici a povolíme šikmé úhly
-        return search_pass(
-            distances=(0.7, 0.4, 1.1, 1.5, 1.8),
+        # Záložní průchod: širší úhly a vzdálenější pohled do dosahu LiDARu (vždy otočitelné)
+        cand2 = search_pass(
+            distances=(0.7, 1.1, 1.6, 2.2, 2.9, 3.6, 4.2),
             angles_deg=(0.0, -25.0, 25.0, -55.0, 55.0, -90.0, 90.0, -135.0, 135.0, 180.0),
-            min_clearance_m=min(self.viewpoint_clearance_m, 0.38),
+            min_clearance_m=0.30,
             los_targets=((anchor_x, anchor_y), (fx, fy)),
         )
+        if cand2 is not None:
+            return cand2
+
+        # Průchod 3 ("nakouknout před vjezdem"): najde poslední otočitelný bod po cestě před úzkou kapsou
+        if parent is not None and start_cell is not None:
+            aix, aiy = plan_grid.world_to_idx(anchor_x, anchor_y)
+            r_cells = int(math.ceil(2.2 / plan_grid.res_m))
+            n_g = plan_grid.size
+            closest_pass_cell: Optional[Tuple[int, int]] = None
+            closest_pass_d2 = float("inf")
+            for px_i in range(max(0, aix - r_cells), min(n_g, aix + r_cells + 1)):
+                for py_i in range(max(0, aiy - r_cells), min(n_g, aiy + r_cells + 1)):
+                    if not plan_grid.cspace_free[px_i, py_i]:
+                        continue
+                    if not math.isfinite(float(wave_dist[px_i, py_i])):
+                        continue
+                    pwx, pwy = plan_grid.idx_to_world(px_i, py_i)
+                    d2 = (pwx - anchor_x) ** 2 + (pwy - anchor_y) ** 2
+                    if d2 > 2.2 * 2.2 or d2 >= closest_pass_d2:
+                        continue
+                    if self._has_line_of_sight(plan_grid, pwx, pwy, anchor_x, anchor_y):
+                        closest_pass_d2 = d2
+                        closest_pass_cell = (px_i, py_i)
+
+            if closest_pass_cell is not None:
+                cx_i, cy_i = closest_pass_cell
+                sx_i, sy_i = start_cell
+                guard = n_g * n_g
+                while guard > 0:
+                    wx_c, wy_c = plan_grid.idx_to_world(cx_i, cy_i)
+                    d_to_f = math.hypot(anchor_x - wx_c, anchor_y - wy_c)
+                    if d_to_f <= 4.5 and self._has_line_of_sight(plan_grid, wx_c, wy_c, anchor_x, anchor_y):
+                        vyaw_c = (
+                            math.atan2(anchor_y - wy_c, anchor_x - wx_c)
+                            if d_to_f > 0.1
+                            else base_angle
+                        )
+                        if self._is_turnable_viewpoint(plan_grid, wx_c, wy_c, vyaw_c):
+                            return (cx_i, cy_i, wx_c, wy_c, vyaw_c, anchor_x, anchor_y, has_boundary)
+                    if cx_i == sx_i and cy_i == sy_i:
+                        break
+                    pflat = int(parent[cx_i, cy_i])
+                    if pflat < 0:
+                        break
+                    cx_i, cy_i = pflat // n_g, pflat % n_g
+                    guard -= 1
+
+        return None
 
     def detect_suspicious_barriers(
         self, plan_grid: PlanningGrid, now: float = 0.0
@@ -674,8 +810,8 @@ class FrontierExplorer:
 
         best = None
         best_cost = float("inf")
-        min_clr = min(self.viewpoint_clearance_m, 0.38)
-        for d_vp in (2.5, 2.0, 1.5, 3.0, 1.1):
+        min_clr = min(self.viewpoint_clearance_m, 0.34)
+        for d_vp in (2.5, 2.0, 1.5, 3.0, 3.6, 1.1):
             for deg in (0.0, -20.0, 20.0, -45.0, 45.0):
                 ang = base_dir + math.radians(deg)
                 vx = fx + d_vp * math.cos(ang)
@@ -691,10 +827,12 @@ class FrontierExplorer:
                 wvx, wvy = plan_grid.idx_to_world(vix, viy)
                 if not self._has_line_of_sight_to_barrier(plan_grid, wvx, wvy, fx, fy):
                     continue
+                vyaw = math.atan2(fy - wvy, fx - wvx)
+                if not self._is_turnable_viewpoint(plan_grid, wvx, wvy, vyaw):
+                    continue
                 cost = wd + 0.015 * abs(deg)
                 if cost < best_cost:
                     best_cost = cost
-                    vyaw = math.atan2(fy - wvy, fx - wvx)
                     best = (vix, viy, wvx, wvy, vyaw, fx, fy)
             if best is not None:
                 return best
@@ -726,13 +864,25 @@ class FrontierExplorer:
         reachable_count = 0
 
         for cid, (cx_arr, cy_arr) in enumerate(clusters):
-            vp = self._find_viewpoint_for_cluster(plan_grid, cx_arr, cy_arr, wave_dist)
+            vp = self._find_viewpoint_for_cluster(
+                plan_grid, cx_arr, cy_arr, wave_dist, parent=parent, start_cell=start_cell
+            )
             if vp is None:
                 continue
-            reachable_count += 1
             vix, viy, vx, vy, vyaw, fx, fy, is_boundary = vp
             d_path = float(wave_dist[vix, viy])
             gain = len(cx_arr)
+
+            raw_path = self._reconstruct_path(plan_grid, parent, start_cell, (vix, viy))
+            shifted_path = self._apply_keep_right_offset(plan_grid, raw_path)
+            if self._validate_path_segments(plan_grid, shifted_path):
+                chosen_path = shifted_path
+            elif self._validate_path_segments(plan_grid, raw_path):
+                chosen_path = raw_path
+            else:
+                continue
+
+            reachable_count += 1
 
             # Odhad natočení na začátku trasy k viewpointu (pravidlo pravé ruky dává mírný bonus vpravo)
             ang_to_vp = math.atan2(vy - robot_y, vx - robot_x)
@@ -759,8 +909,6 @@ class FrontierExplorer:
 
             if score < best_score:
                 best_score = score
-                path_xy = self._reconstruct_path(plan_grid, parent, start_cell, (vix, viy))
-                path_xy = self._apply_keep_right_offset(plan_grid, path_xy)
                 best_target = FrontierTarget(
                     cluster_id=cid,
                     viewpoint_x=vx,
@@ -770,7 +918,7 @@ class FrontierExplorer:
                     frontier_y=fy,
                     gain_cells=gain,
                     path_dist_m=d_path,
-                    path_xy=path_xy,
+                    path_xy=chosen_path,
                     is_boundary=is_boundary,
                     score=score,
                 )

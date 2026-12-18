@@ -84,14 +84,18 @@ struct SurfaceFrameResult {
 class SurfaceAnalyzer {
 public:
     static constexpr int kGridN = 120;
+    static constexpr std::size_t kGridCells = static_cast<std::size_t>(kGridN * kGridN);
 
     explicit SurfaceAnalyzer(const SurfaceConfig& cfg = SurfaceConfig{})
-        : cfg_(cfg), slope_tan_max_(std::tan(cfg.max_slope_deg * static_cast<float>(kDegToRad))) {
+        : cfg_(cfg),
+          slope_tan_max_(std::tan(cfg.max_slope_deg * static_cast<float>(kDegToRad))),
+          grid_(kGridCells),
+          next_grid_(kGridCells) {
         reset();
     }
 
     void reset() {
-        for (auto& c : grid_) c = SurfaceCell{};
+        std::fill(grid_.begin(), grid_.end(), SurfaceCell{});
         // Initialize footprint directly under robot wheels as smooth flat ground (z = 0)
         // because operator starts the robot in a traversable spot.
         for (int ix = 0; ix < kGridN; ++ix) {
@@ -113,7 +117,7 @@ public:
     /// Shift/warp local 12x12 m grid by relative robot motion delta_T (from previous CoR to current CoR)
     /// and apply gentle temporal memory aging.
     void warpByMotion(const SE3d& delta_T) {
-        std::array<SurfaceCell, kGridN * kGridN> next{};
+        std::fill(next_grid_.begin(), next_grid_.end(), SurfaceCell{});
         const SE3d inv_T = delta_T.inverse();
         constexpr float kDecay = 0.72f;
 
@@ -131,7 +135,7 @@ public:
                 int ny = coordToIdx(p_new.y);
                 if (nx < 0 || nx >= kGridN || ny < 0 || ny >= kGridN) continue;
 
-                SurfaceCell& dst = next[static_cast<std::size_t>(nx * kGridN + ny)];
+                SurfaceCell& dst = next_grid_[static_cast<std::size_t>(nx * kGridN + ny)];
                 float g_w = src.ground_count * kDecay;
                 if (g_w > dst.ground_count) {
                     dst.ground_count = g_w;
@@ -148,7 +152,7 @@ public:
                 dst.obs_min_z = std::min(dst.obs_min_z, src.obs_min_z);
             }
         }
-        grid_ = next;
+        grid_.swap(next_grid_);
     }
 
     /// Analyze a single leveled 2.34 ms slice: compute intra-slice derivatives, step jumps,
@@ -483,7 +487,8 @@ private:
 
     SurfaceConfig cfg_;
     float slope_tan_max_;
-    std::array<SurfaceCell, kGridN * kGridN> grid_{};
+    std::vector<SurfaceCell> grid_;
+    std::vector<SurfaceCell> next_grid_;
 };
 
 } // namespace lidar_core
